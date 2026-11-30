@@ -88,13 +88,31 @@ character(len=128) :: tag='Two-stream gray atmosphere'
 !       'thin'  : cloud from the base up `cld_thin_nscale` pressure scale
 !                 heights (default 1), i.e. up to p_base*exp(-cld_thin_nscale).
 !     Cells between the base and the limit are cloudy only where T < Tcond.
-!     The limit is applied to cld_flag, so it affects the TOA albedo and the
-!     LW and SW opacities. Outputs cld_p_cbase and cld_p_ctop (Pa, 0 if cloud-free).
+!     The limit is applied to cld_flag, so it affects the TOA albedo, the
+!     cloud-top reflection and the LW and SW opacities. Outputs cld_p_cbase
+!     and cld_p_ctop (Pa, 0 if cloud-free).
 !
 !   Cloud-dependent TOA albedo:
 !   - set `do_cld_toa_albedo` to .true. to set TOA albedo = `cld_toa_albedo`
 !     (default 0.6) in any column with at least one cloudy level (cld_flag).
 !     Requires do_cld_condensation = .true. Outputs cld_toa_albedo.
+!
+!   Cloud-top shortwave reflection:
+!   - set `do_cld_sw_reflection` to .true. to reflect a fraction
+!     `cld_sw_albedo` (Ab, default 0.6) of the downward SW flux at the top of
+!     the highest cloudy layer (ktop, the first level from the model top with
+!     cld_flag = 1). Below that interface
+!         sw_down(k) -> (1 - Ab) * sw_down(k)      for half levels k > ktop
+!     i.e. the flux entering the cloud-top layer is sw_down(ktop) and the
+!     flux leaving it is (1-Ab)*sw_down(ktop)*exp(-dtau_layer).
+!   - The reflected flux R = Ab * sw_down(ktop) is added to sw_up at all half
+!     levels at and above the cloud top (k <= ktop), so it is lost to space
+!     rather than being deposited as heating in the cloud-top layer. As with
+!     the existing surface-reflected stream, the upward beam is not
+!     attenuated on its way out.
+!   - Requires do_cld_condensation = .true. and rad_scheme = "frierson" or
+!     "byrne". Using it together with do_cld_toa_albedo double counts cloud
+!     reflection (a NOTE is issued). Outputs cld_sw_refl (W/m2).
 !
 !   Cloud optical depth (Roman & Rauscher 2019, ApJ 872, 1, Eqs. 1-2):
 !   - per cloudy cell (cld_flag), mass of condensible gas and optical depth
@@ -122,9 +140,9 @@ character(len=128) :: tag='Two-stream gray atmosphere'
 !     depth is summed downward from the model top and added to sw_tau.
 !     The grey SW stream is pure attenuation (no scattering), so cloud SW
 !     extinction is deposited as heating in the cloudy layers; reflection by
-!     the cloud is represented only by do_cld_toa_albedo. Requires
-!     do_cld_condensation = .true. and rad_scheme = "frierson" or "byrne".
-!     Outputs cld_tau_sw.
+!     the cloud is represented by do_cld_sw_reflection (or do_cld_toa_albedo).
+!     Requires do_cld_condensation = .true. and rad_scheme = "frierson" or
+!     "byrne". Outputs cld_tau_sw.
 !==================================================================================
 
 ! public interfaces
@@ -172,8 +190,8 @@ real    :: cld_p_coeff  = 1.0      ! coefficient on log10(P_bar)
 real    :: cld_mh_coeff = 1.0      ! coefficient on log10(cld_mh)
 real, parameter :: pa_per_bar = 1.0e5
 
-! cloud vertical extent (applied to cld_flag, so it limits the TOA albedo
-! and the LW and SW opacities)
+! cloud vertical extent (applied to cld_flag, so it limits the TOA albedo,
+! the cloud-top reflection and the LW and SW opacities)
 !   'none'  : every cell with T < Tcond is cloudy
 !   'thick' : from the deepest T < Tcond level up to cld_thick_ptop
 !   'thin'  : from the deepest T < Tcond level up cld_thin_nscale pressure
@@ -187,6 +205,10 @@ integer :: cld_ext = CLD_EXT_NONE
 ! cloud-dependent TOA albedo
 logical :: do_cld_toa_albedo = .false.
 real    :: cld_toa_albedo    = 0.6   ! TOA albedo in columns with any cloudy level
+
+! cloud-top shortwave reflection
+logical :: do_cld_sw_reflection = .false.
+real    :: cld_sw_albedo        = 0.6   ! Ab: fraction of downward SW reflected at the cloud top
 
 ! cloud optical depth (Roman & Rauscher 2019, ApJ 872, 1, eqs. 1-2)
 logical :: do_cld_lw_opacity = .false.
@@ -207,6 +229,8 @@ real, parameter :: universal_gas_const = 8314.4621
 real, allocatable, dimension(:,:,:) :: tcond_cld, cld_flag, cld_cond_flag
 real, allocatable, dimension(:,:,:) :: mgas_cld, tau_lw_cld, tau_sw_cld
 real, allocatable, dimension(:,:)   :: p_cbase_cld, p_ctop_cld   ! Pa, 0 if cloud-free
+integer, allocatable, dimension(:,:) :: k_ctop_cld               ! index of highest cloudy layer, 0 if cloud-free
+real, allocatable, dimension(:,:)   :: sw_refl_cld               ! SW flux reflected at cloud top, W/m2
 real, allocatable, dimension(:,:)   :: toa_albedo
 
 character(len=32) :: rad_scheme = 'frierson'
@@ -279,6 +303,7 @@ namelist /two_stream_gray_rad_nml/ solar_constant, del_sol, &
            do_cld_condensation, cld_mh, cld_A, cld_B, cld_p_coeff, cld_mh_coeff, &
            cld_extent, cld_thick_ptop, cld_thin_nscale, &
            do_cld_toa_albedo, cld_toa_albedo, &
+           do_cld_sw_reflection, cld_sw_albedo, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part
 !==================================================================================
@@ -288,7 +313,7 @@ integer :: id_olr, id_swdn_sfc, id_swdn_toa, id_net_lw_surf, id_lwdn_sfc, id_lwu
            id_tdt_rad, id_tdt_solar, id_flux_rad, id_flux_lw, id_flux_sw, id_coszen, id_fracsun, &
            id_lw_dtrans, id_lw_dtrans_win, id_sw_dtrans, id_co2, id_nudge_flux, id_tau, &
            id_tcond_cld, id_cld_flag, id_toa_albedo, id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld, &
-           id_cld_cond_flag, id_p_cbase_cld, id_p_ctop_cld
+           id_cld_cond_flag, id_p_cbase_cld, id_p_ctop_cld, id_sw_refl_cld
 
 character(len=10), parameter :: mod_name = 'two_stream'
 
@@ -378,6 +403,23 @@ if (do_cld_toa_albedo .and. .not. do_cld_condensation) then
 endif
 if (cld_toa_albedo < 0.0 .or. cld_toa_albedo >= 1.0) then
   call error_mesg('two_stream_gray_rad','cld_toa_albedo must be in [0,1).', FATAL)
+endif
+
+! cloud-top shortwave reflection: requirements
+if (do_cld_sw_reflection) then
+  if (.not. do_cld_condensation) then
+    call error_mesg('two_stream_gray_rad','do_cld_sw_reflection requires do_cld_condensation = .true.', FATAL)
+  endif
+  if (uppercase(trim(rad_scheme)) /= 'FRIERSON' .and. uppercase(trim(rad_scheme)) /= 'BYRNE') then
+    call error_mesg('two_stream_gray_rad','do_cld_sw_reflection is currently only implemented for rad_scheme = "frierson" or "byrne".', FATAL)
+  endif
+  if (cld_sw_albedo < 0.0 .or. cld_sw_albedo > 1.0) then
+    call error_mesg('two_stream_gray_rad','cld_sw_albedo must be in [0,1].', FATAL)
+  endif
+  if (do_cld_toa_albedo) then
+    call error_mesg('two_stream_gray_rad','do_cld_sw_reflection and do_cld_toa_albedo are both on: '// &
+                    'cloud reflection is applied twice (TOA albedo and cloud-top reflection).', NOTE)
+  endif
 endif
 
 ! cloud longwave opacity: scheme-specific requirements
@@ -493,6 +535,12 @@ if (do_cld_condensation) then
   allocate (cld_cond_flag  (ie-is+1, je-js+1, num_levels))
   allocate (p_cbase_cld    (ie-is+1, je-js+1))
   allocate (p_ctop_cld     (ie-is+1, je-js+1))
+  allocate (k_ctop_cld     (ie-is+1, je-js+1))
+endif
+
+if (do_cld_sw_reflection) then
+  allocate (sw_refl_cld    (ie-is+1, je-js+1))
+  sw_refl_cld = 0.0
 endif
 
 if (do_cld_lw_opacity .or. do_cld_sw_opacity) then
@@ -654,6 +702,11 @@ end select
                'TOA albedo applied to insolation', &
                'none', missing_value=missing_value            )
 
+    id_sw_refl_cld = &
+    register_diag_field ( mod_name, 'cld_sw_refl', axes(1:2), Time, &
+               'SW flux reflected upward at the '//trim(sp)//' cloud top', &
+               'W/m2', missing_value=missing_value            )
+
     id_mgas_cld = &
     register_diag_field ( mod_name, 'cld_mgas', axes(1:3), Time, &
                'Mass of condensible gas ('//trim(sp)//' cloud) per unit area in cloudy cells', &
@@ -686,7 +739,7 @@ real, intent(out), dimension(:,:)   :: net_surf_sw_down
 real, intent(out), dimension(:,:)   :: surf_lw_down
 real, intent(in), dimension(:,:,:)  :: t, q,  p_half
 real, intent(in), dimension(:,:) :: const_correct, nudge_out
-integer :: i, j, k, n, dyofyr
+integer :: i, j, k, n, dyofyr, kt
 
 integer :: seconds, year_in_s, days
 real :: r_seconds, frac_of_day, frac_of_year, gmt, time_since_ae, rrsun, day_in_s, r_solday, r_total_seconds, r_days, r_dt_rad_avg, dt_rad_radians
@@ -817,8 +870,8 @@ end if
 ! =================================================================================
 ! Condensate cloud flags (incl. vertical-extent limit), cloud optical depths and
 ! cloud-dependent TOA albedo (must precede the SW calculation). cld_flag here is
-! already limited by cld_extent, so the albedo and the LW/SW opacities all see
-! the limited cloud.
+! already limited by cld_extent, so the albedo, the cloud-top reflection and the
+! LW/SW opacities all see the limited cloud.
 if (do_cld_condensation) call cld_condensation(p_half, t, Time_diag)
 if (do_cld_lw_opacity .or. do_cld_sw_opacity) call cld_opacity(p_half, Time_diag)
 
@@ -875,6 +928,25 @@ case(B_FRIERSON, B_BYRNE)
   do k = 1, n+1
      sw_down(:,:,k)   = (1.0 - toa_albedo(:,:)) * insolation(:,:) * exp(-sw_tau(:,:,k))
   end do
+
+  ! cloud-top reflection: at the top interface of the highest cloudy layer
+  ! (half level kt = k_ctop_cld) a fraction cld_sw_albedo of the downward
+  ! flux is reflected. Every half level below that interface (k > kt) has its
+  ! downward flux scaled by (1 - Ab), so that the flux leaving the cloud-top
+  ! layer is (1-Ab) * sw_down(kt) * exp(-dtau_layer). The reflected flux is
+  ! stored in sw_refl_cld and added to sw_up above the cloud in _rad_up.
+  if (do_cld_sw_reflection) then
+    sw_refl_cld = 0.0
+    do j = 1, size(t,2)
+      do i = 1, size(t,1)
+        kt = k_ctop_cld(i,j)
+        if (kt > 0) then
+          sw_refl_cld(i,j)       = cld_sw_albedo * sw_down(i,j,kt)
+          sw_down(i,j,kt+1:n+1)  = (1.0 - cld_sw_albedo) * sw_down(i,j,kt+1:n+1)
+        endif
+      end do
+    end do
+  endif
 
 case(B_SCHNEIDER_LIU)
   ! Schneider & Liu 2009 Giant planet scheme
@@ -1081,6 +1153,11 @@ if ( id_toa_albedo > 0 ) then
    used = send_data ( id_toa_albedo, toa_albedo, Time_diag)
 endif
 
+!------- SW flux reflected at the cloud top ------------
+if ( do_cld_sw_reflection .and. id_sw_refl_cld > 0 ) then
+   used = send_data ( id_sw_refl_cld, sw_refl_cld, Time_diag)
+endif
+
 return
 end subroutine two_stream_gray_rad_down
 
@@ -1149,6 +1226,16 @@ end select
 do k = 1, n+1
    sw_up(:,:,k)   = albedo(:,:) * sw_down(:,:,n+1)
 end do
+
+! add the flux reflected at the cloud top to the upward SW stream at all half
+! levels at and above the cloud-top interface (k <= k_ctop_cld). Cloud-free
+! columns have k_ctop_cld = 0 and are unaffected. Like the surface-reflected
+! stream, the reflected beam is not attenuated on the way up.
+if (do_cld_sw_reflection) then
+  do k = 1, n+1
+    where (k_ctop_cld >= k) sw_up(:,:,k) = sw_up(:,:,k) + sw_refl_cld
+  end do
+endif
 
 ! net fluxes (positive up)
 lw_flux  = lw_up - lw_down
@@ -1226,13 +1313,15 @@ subroutine cld_condensation(p_half, t, Time_diag)
 !    this is the MgSiO3 curve  log10(P_bar) = 13.43 - 28665/T - log10(mh).
 !
 ! 2) Applies the vertical-extent limit to give cld_flag, which is what the TOA
-!    albedo and LW/SW opacities use. Cloud base = deepest level with T < Tcond
-!    (k = 1 is the model top). Cells with full-level pressure below p_lim are
-!    cleared:
+!    albedo, cloud-top reflection and LW/SW opacities use. Cloud base = deepest
+!    level with T < Tcond (k = 1 is the model top). Cells with full-level
+!    pressure below p_lim are cleared:
 !      'none' : p_lim = 0 (no ceiling)
 !      'thick': p_lim = cld_thick_ptop
 !      'thin' : p_lim = p_base * exp(-cld_thin_nscale)
 !    Cells between the base and p_lim are cloudy only where T < Tcond.
+!    The index of the highest cloudy layer is stored in k_ctop_cld (0 if
+!    cloud-free) for the cloud-top SW reflection.
 
 real, intent(in), dimension(:,:,:) :: p_half, t
 type(time_type), intent(in)        :: Time_diag
@@ -1271,6 +1360,7 @@ end do
 cld_flag    = cld_cond_flag
 p_cbase_cld = 0.0
 p_ctop_cld  = 0.0
+k_ctop_cld  = 0
 
 do j = 1, size(t,2)
   do i = 1, size(t,1)
@@ -1308,6 +1398,7 @@ do j = 1, size(t,2)
 
     p_cbase_cld(i,j) = p_full(i,j,kbase)
     p_ctop_cld(i,j)  = p_full(i,j,ktop)
+    k_ctop_cld(i,j)  = ktop
   end do
 end do
 
@@ -1412,7 +1503,8 @@ if(lw_scheme.eq.B_SCHNEIDER_LIU) then
 	deallocate (b_surf_gp)
 endif
 
-if (do_cld_condensation) deallocate (tcond_cld, cld_flag, cld_cond_flag, p_cbase_cld, p_ctop_cld)
+if (do_cld_condensation) deallocate (tcond_cld, cld_flag, cld_cond_flag, p_cbase_cld, p_ctop_cld, k_ctop_cld)
+if (do_cld_sw_reflection) deallocate (sw_refl_cld)
 if (do_cld_lw_opacity .or. do_cld_sw_opacity) deallocate (mgas_cld)
 if (do_cld_lw_opacity) deallocate (tau_lw_cld)
 if (do_cld_sw_opacity) deallocate (tau_sw_cld)

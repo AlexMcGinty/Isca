@@ -18,7 +18,9 @@ cb.compile()  # compile the source code to working directory $GFDL_WORK/codebase
 # and output diagnostics
 exp = Experiment('TOI_516b_Ps_exp', codebase=cb)
 
-
+DT_ATMOS             = 5                      # s, must match main_nml dt_atmos
+OUTPUT_EVERY_N_STEPS = 400
+HF_FREQ_SECONDS      = DT_ATMOS * OUTPUT_EVERY_N_STEPS  
 
 #Tell model how to write diagnostics
 # Begin with yearly, this is modified to 6hrly for the last 10 years of simulation below (Line 314 and Line 338)
@@ -43,41 +45,12 @@ diag.add_field('vert_turb', 'z_pbl', time_avg=True)
 diag.add_field('vert_turb', 'diff_t', time_avg=True)
 # condensate cloud diagnostics (generic cld_* names)
 diag.add_field('two_stream', 'cld_tcond', time_avg=True)
-diag.add_field('two_stream', 'cld_flag', time_avg=True)
-diag.add_field('two_stream', 'cld_toa_albedo', time_avg=True)
+diag.add_field('two_stream', 'cld_tau_lw',time_avg=True)
+diag.add_field('two_stream', 'cld_flag',  time_avg=True)
 diag.add_field('two_stream', 'cld_mgas', time_avg=True)
-diag.add_field('two_stream', 'cld_tau_lw', time_avg=True)
 diag.add_field('two_stream', 'cld_tau_sw', time_avg=True)
-# diag2 = DiagTable()
-# diag2.add_file('atmos_monthly', 30, 'days', time_units='days')
 
-# #Tell model which diagnostics to write
-# diag2.add_field('dynamics', 'ps', time_avg=True)
-# diag2.add_field('dynamics', 'bk')
-# diag2.add_field('dynamics', 'pk')
-# diag2.add_field('dynamics', 'ucomp', time_avg=True)
-# diag2.add_field('dynamics', 'vcomp', time_avg=True)
-# diag2.add_field('dynamics', 'temp', time_avg=True)
-# diag2.add_field('dynamics', 'sphum', time_avg=True)
-# diag2.add_field('dynamics', 'height', time_avg=True)
-# diag2.add_field('dynamics', 'ucomp_height', time_avg=True)
-# diag2.add_field('dynamics', 'vcomp_height', time_avg=True)
-# diag2.add_field('dynamics', 'ucomp_temp', time_avg=True)
-# diag2.add_field('dynamics', 'vcomp_temp', time_avg=True)
-# diag2.add_field('dynamics', 'sphum_u', time_avg=True)
-# diag2.add_field('dynamics', 'sphum_v', time_avg=True)
-# diag2.add_field('atmosphere', 'precipitation', time_avg=True)
-# diag2.add_field('atmosphere', 'convection_rain', time_avg=True)
-# diag2.add_field('two_stream', 'flux_sw', time_avg=True)
-# diag2.add_field('two_stream', 'flux_lw', time_avg=True)
-# diag2.add_field('mixed_layer', 'flux_lhe', time_avg=True)
-# diag2.add_field('mixed_layer', 'flux_t', time_avg=True)
-# diag2.add_field('mixed_layer', 't_surf', time_avg=True)
-# diag2.add_field('vert_turb', 'z_pbl', time_avg=True)
-
-
-
-exp.diag_table = diag # register diag table 
+exp.diag_table = diag  # register diag table
 
 
 #Empty the run directory ready to run
@@ -280,14 +253,16 @@ exp.namelist = namelist = Namelist({
         'cld_toa_albedo' : 0.6,
         # cloud longwave opacity (R&R 2019 Eqs. 1-2)
         'do_cld_lw_opacity': True,
-        'do_cld_sw_opacity': True,
-        'cld_x_gas' : 1e-4,
+        'do_cld_sw_opacity': False,
+        'do_cld_sw_reflection': True,
+        'cld_x_gas' : 1e-3,
         'cld_mu_gas' : 100.8,
         'cld_Q_lw_eff' : 0.01,
         'cld_Q_sw_eff' : 2.76,
         'cld_r_part' : 0.2e-6,
         'cld_rho_part' : 3.2e3,
         'cld_f_cond' : 0.01,
+        'cld_sw_albedo' : 0.7,
         'cld_extent' : 'thick',
         'cld_thick_ptop' : 100, #Pa
         'cld_thin_nscale' : 1.0,
@@ -368,8 +343,9 @@ exp.namelist = namelist = Namelist({
 
 if __name__ == "__main__":
     # Define parameter values
-    F_list = [0.1,0.1]
-    pressures_bar = [1]   # in bar
+    F_list = [0.1,0.01,0.001]
+    pressures_bar = [10]   # in bar
+    Albedo_list = [0.9]
     lw_optical_depths = {0.1:1.38,1:13.8 ,3:41.4,5:69,10:138}  # mapping Ps -> tau
     sw_optical_depths = {0.1:0.215, 1:2.15, 3:6.45, 5:10.75, 10:21.5}
     M = 18.0153
@@ -378,29 +354,31 @@ if __name__ == "__main__":
     gamma = Rd / Cp
     for Ps in pressures_bar:
         for F in F_list:
-            od_lw = lw_optical_depths[Ps]   # get optical depth for given Ps
-            od_sw = sw_optical_depths[Ps]
-            f = F  
-            run_exp = exp.derive(f"TOI_561b/Grey_clouds10/TOI_561b_H2O_atm_lw_{od_lw}_sw_{od_sw}_{Ps}_bar_f_{f}_thick_clouds")
+            for Ab in Albedo_list:
+                od_lw = lw_optical_depths[Ps]   # get optical depth for given Ps
+                od_sw = sw_optical_depths[Ps]
+                f = F  
+                run_exp = exp.derive(f"TOI_561b/Grey_clouds13/TOI_561b_H2O_atm_lw_{od_lw}_sw_{od_sw}_{Ps}_bar_f_{f}_thick_clouds_Ab_{Ab}")
 
-            # Convert bar to Pa
-            Ps_Pa = Ps * 1e5
+                # Convert bar to Pa
+                Ps_Pa = Ps * 1e5
 
-            # Update namelist parameters
-            run_exp.namelist['constants_nml']['pstd'] = Ps_Pa
-            run_exp.namelist['constants_nml']['pstd_mks'] = Ps_Pa * 10
-            run_exp.namelist['spectral_dynamics_nml']['reference_sea_level_press'] = Ps_Pa
-            run_exp.namelist['two_stream_gray_rad_nml']['ir_tau_eq'] = od_lw
-            run_exp.namelist['two_stream_gray_rad_nml']['ir_tau_pole'] = od_lw 
-            run_exp.namelist['two_stream_gray_rad_nml']['atm_abs'] = od_sw 
-            run_exp.namelist['constants_nml']['rdgas'] = Rd
-            run_exp.namelist['constants_nml']['kappa'] = gamma
-            run_exp.namelist['diffusivity_nml']['tj_bl_pres'] = 85000. * Ps
-            run_exp.namelist['diffusivity_nml']['tj_strato_pres'] = 10000. / 2. * Ps
-            run_exp.namelist['damping_driver_nml']['sponge_pbottom'] = 260. * Ps
-            run_exp.namelist['two_stream_gray_rad_nml']['cld_f_cond'] = f
+                # Update namelist parameters
+                run_exp.namelist['constants_nml']['pstd'] = Ps_Pa
+                run_exp.namelist['constants_nml']['pstd_mks'] = Ps_Pa * 10
+                run_exp.namelist['spectral_dynamics_nml']['reference_sea_level_press'] = Ps_Pa
+                run_exp.namelist['two_stream_gray_rad_nml']['ir_tau_eq'] = od_lw
+                run_exp.namelist['two_stream_gray_rad_nml']['ir_tau_pole'] = od_lw 
+                run_exp.namelist['two_stream_gray_rad_nml']['atm_abs'] = od_sw 
+                run_exp.namelist['constants_nml']['rdgas'] = Rd
+                run_exp.namelist['constants_nml']['kappa'] = gamma
+                run_exp.namelist['diffusivity_nml']['tj_bl_pres'] = 85000. * Ps
+                run_exp.namelist['diffusivity_nml']['tj_strato_pres'] = 10000. / 2. * Ps
+                run_exp.namelist['damping_driver_nml']['sponge_pbottom'] = 260. * Ps
+                run_exp.namelist['two_stream_gray_rad_nml']['cld_f_cond'] = f
+                run_exp.namelist['two_stream_gray_rad_nml']['cld_sw_albedo'] = Ab
 
-            overwrite=False
-            run_exp.run(1, use_restart=False, num_cores=NCORES, overwrite_data=overwrite)
-            for i in range(2,51):
-                run_exp.run(i, num_cores=NCORES, overwrite_data=overwrite)
+                overwrite=False
+                run_exp.run(1, use_restart=False, num_cores=NCORES, overwrite_data=overwrite)
+                for i in range(2,51):
+                    run_exp.run(i, num_cores=NCORES, overwrite_data=overwrite)
