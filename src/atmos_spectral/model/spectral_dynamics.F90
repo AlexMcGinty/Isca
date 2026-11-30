@@ -27,6 +27,8 @@ use mpp_mod, only: input_nml_file
 use fms_mod, only: open_namelist_file
 #endif
 
+use             fms_io_mod, only: field_exist
+
 use                fms_mod, only: mpp_pe, mpp_root_pe, error_mesg, NOTE, FATAL, write_version_number, stdlog, &
                                   close_file, open_restart_file, file_exist, set_domain,                      &
                                   read_data, write_data, check_nml_error, lowercase, uppercase, mpp_npes,     &
@@ -560,6 +562,14 @@ if(file_exist(trim(file))) then
     call read_data(trim(file), 'psg', psg(:,:,  nt), grid_domain, timelevel=nt)
     do ntr = 1,num_tracers
       tr_name = trim(tracer_attributes(ntr)%name)
+      if(.not. field_exist(trim(file), trim(tr_name)) .and. &
+         uppercase(trim(tracer_attributes(ntr)%numerical_representation)) == 'GRID') then
+        ! tracer added since this restart was written: start it from zero
+        if(mpp_pe() == mpp_root_pe() .and. nt == 1) call error_mesg('spectral_dynamics_init', &
+           'tracer '//trim(tr_name)//' not in '//trim(file)//'; initialising it to zero', NOTE)
+        grid_tracers(:,:,:,nt,ntr) = 0.0
+        cycle
+      endif
       call read_data(trim(file), trim(tr_name), grid_tracers(:,:,:,nt,ntr), grid_domain, timelevel=nt)
       if(uppercase(trim(tracer_attributes(ntr)%numerical_representation)) == 'SPECTRAL') then
         call read_data(trim(file), trim(tr_name)//'_real', real_part, spectral_domain, timelevel=nt)
