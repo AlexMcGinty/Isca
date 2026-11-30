@@ -14,11 +14,12 @@ module sio2_tracer_mod
 !     form, so tau_bottom = 0 sets the level exactly to the table value
 !     each step (a Dirichlet condition).
 !
-!  2. Convective mixing. Isca's dry_convection scheme only adjusts
-!     temperature. If do_conv_mixing is true, the tracer is relaxed
-!     towards its pressure-weighted column mean between the lowest level
-!     and the level of zero buoyancy (klzb) returned by dry_convection.
-!     This conserves the column tracer mass exactly.
+!  2. Convective mixing. Isca's dry convection schemes (DRY and DRYADJ)
+!     only adjust temperature. If do_conv_mixing is true, the caller
+!     passes a mask of the levels the convection scheme adjusted this
+!     step, and the tracer in each vertically contiguous run of masked
+!     levels is relaxed towards that run's pressure-weighted mean. This
+!     conserves the column tracer mass exactly.
 !
 !  The tracer is carried as a MOLE FRACTION (mol/mol). With a constant
 !  mean molecular weight this is proportional to the mass mixing ratio,
@@ -135,22 +136,23 @@ subroutine sio2_tracer_init(axes, Time, tracer_index)
 end subroutine sio2_tracer_init
 
 !=======================================================================
-subroutine sio2_tracer(Time, delta_t, t_surf, p_half, tracer_prev, dt_tracers, klzb, grav)
+subroutine sio2_tracer(Time, delta_t, t_surf, p_half, tracer_prev, dt_tracers, grav, conv_mask)
   ! Adds bottom-BC and convective-mixing tendencies to dt_tracers(:,:,:,ntr).
-  ! klzb is optional: pass it only when dry_convection has been called.
+  ! conv_mask (optional): .true. on levels adjusted by convection this step.
   type(time_type), intent(in)    :: Time
   real,            intent(in)    :: delta_t            ! leapfrog step (2*dt, or dt on first step)
   real,            intent(in)    :: t_surf(:,:)
   real,            intent(in)    :: p_half(:,:,:)
   real,            intent(in)    :: tracer_prev(:,:,:) ! tracer at 'previous' time level
   real,            intent(inout) :: dt_tracers(:,:,:,:)
-  integer, optional, intent(in)  :: klzb(:,:)
   real,            intent(in)    :: grav
+  logical, optional, intent(in)  :: conv_mask(:,:,:)
 
-  real, dimension(size(t_surf,1), size(t_surf,2)) :: x_eq, colmean, colmass
+  real, dimension(size(t_surf,1), size(t_surf,2)) :: x_eq, colmass
+  real    :: segmean
   real, dimension(size(tracer_prev,1), size(tracer_prev,2), size(tracer_prev,3)) :: x, bc_tend, conv_tend, dp
   real    :: fac
-  integer :: i, j, k, nlev, kb, ktop
+  integer :: i, j, k, nlev, kb, ktop, kbot
   logical :: used
 
   if (.not. module_is_initialized) call error_mesg(mod_name, 'sio2_tracer_init not called', FATAL)
@@ -166,15 +168,28 @@ subroutine sio2_tracer(Time, delta_t, t_surf, p_half, tracer_prev, dt_tracers, k
 
   !---------------- convective mixing (before the BC, so the BC wins at the bottom)
   conv_tend = 0.0
-  if (do_conv_mixing .and. present(klzb)) then
+  if (do_conv_mixing .and. present(conv_mask)) then
      fac = relax_factor(delta_t, tau_conv_mix)
      do j = 1, size(x,2)
         do i = 1, size(x,1)
-           ktop = klzb(i,j)
-           if (ktop < 1 .or. ktop >= nlev) cycle       ! stable column
-           colmass(i,j) = sum(dp(i,j,ktop:nlev))
-           colmean(i,j) = sum(x(i,j,ktop:nlev)*dp(i,j,ktop:nlev)) / colmass(i,j)
-           conv_tend(i,j,ktop:nlev) = fac*(colmean(i,j) - x(i,j,ktop:nlev))/delta_t
+           k = 1
+           do while (k <= nlev)
+              if (.not. conv_mask(i,j,k)) then
+                 k = k + 1
+                 cycle
+              endif
+              ktop = k                                  ! start of a contiguous adjusted run
+              do while (k < nlev)
+                 if (.not. conv_mask(i,j,k+1)) exit
+                 k = k + 1
+              enddo
+              kbot = k
+              if (kbot > ktop) then                     ! need >= 2 levels to mix
+                 segmean = sum(x(i,j,ktop:kbot)*dp(i,j,ktop:kbot)) / sum(dp(i,j,ktop:kbot))
+                 conv_tend(i,j,ktop:kbot) = fac*(segmean - x(i,j,ktop:kbot))/delta_t
+              endif
+              k = kbot + 1
+           enddo
         enddo
      enddo
      x = x + delta_t*conv_tend

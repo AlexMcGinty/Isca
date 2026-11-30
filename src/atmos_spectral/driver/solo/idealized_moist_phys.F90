@@ -890,6 +890,7 @@ real, dimension(:,:,:,:),   intent(inout) :: dt_tracers
 real :: delta_t
 real, dimension(size(ug,1), size(ug,2), size(ug,3)) :: tg_tmp, qg_tmp, RH,tg_interp, mc, dt_ug_conv, dt_vg_conv
 real, dimension(size(ug,1), size(ug,2)) :: ts_sio2 ! surface temperature passed to sio2_tracer
+logical, dimension(size(ug,1), size(ug,2), size(ug,3)) :: sio2_conv_mask ! levels adjusted by convection
 
 ! Simple cloud scheme variabilies to pass to radiation
 real, dimension(size(ug,1), size(ug,2), size(ug,3))    :: cf_rad, reff_rad, qcl_rad, cca_rad
@@ -899,6 +900,7 @@ integer, intent(in) , dimension(:,:),   optional :: kbot
 
 real, dimension(1,1,1):: tracer, tracertnd
 integer :: nql, nqi, nqa   ! tracer indices for stratiform clouds
+integer :: k               ! level loop index (sio2 tracer mask)
 
 if(current == previous) then
    delta_t = dt_real
@@ -1045,7 +1047,7 @@ dt_tracers(:,:,:,nsphum) = dt_tracers(:,:,:,nsphum) + conv_dt_qg
 
 convective_rain = precip
 
-! Rock-vapour tracer: convective mixing (dry_convection only) + T_s lookup-table bottom BC.
+! Rock-vapour tracer: convective mixing (DRY or DRYADJ convection) + T_s lookup-table bottom BC.
 ! t_surf here is the value from the end of the previous step.
 if(do_sio2_tracer) then
   if(mixed_layer_bc) then
@@ -1053,13 +1055,21 @@ if(do_sio2_tracer) then
   else
     ts_sio2 = tg(:,:,num_levels,previous)
   endif
-  if(r_conv_scheme == DRY_CONV) then
+  select case(r_conv_scheme)
+  case(DRY_CONV)        ! adjusted layer runs from the level of zero buoyancy to the bottom
+    do k = 1, num_levels
+      sio2_conv_mask(:,:,k) = (klzbs(:,:) >= 1) .and. (klzbs(:,:) < num_levels) .and. (k >= klzbs(:,:))
+    enddo
     call sio2_tracer(Time, delta_t, ts_sio2, p_half(:,:,:,previous),           &
-                     grid_tracers(:,:,:,previous,nsio2), dt_tracers, klzb=klzbs, grav=grav)
-  else
+                     grid_tracers(:,:,:,previous,nsio2), dt_tracers, grav, conv_mask=sio2_conv_mask)
+  case(DRYADJ_CONV)     ! levels touched by the adjustment
+    sio2_conv_mask = (conv_dt_tg /= 0.0)
     call sio2_tracer(Time, delta_t, ts_sio2, p_half(:,:,:,previous),           &
-                     grid_tracers(:,:,:,previous,nsio2), dt_tracers, grav=grav)
-  endif
+                     grid_tracers(:,:,:,previous,nsio2), dt_tracers, grav, conv_mask=sio2_conv_mask)
+  case default          ! no convective tracer mixing for other schemes
+    call sio2_tracer(Time, delta_t, ts_sio2, p_half(:,:,:,previous),           &
+                     grid_tracers(:,:,:,previous,nsio2), dt_tracers, grav)
+  end select
 endif
 
 ! Perform large scale convection

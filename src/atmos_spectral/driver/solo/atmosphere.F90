@@ -28,7 +28,8 @@ module atmosphere_mod
 #endif
 
 use                  fms_mod, only: set_domain, write_version_number, field_size, file_exist, stdlog, &
-                                    mpp_pe, mpp_root_pe, error_mesg, FATAL, read_data, write_data, nullify_domain
+                                    mpp_pe, mpp_root_pe, error_mesg, FATAL, NOTE, read_data, write_data, nullify_domain
+use               fms_io_mod, only: field_exist
 
 use            constants_mod, only: grav, pi
 
@@ -217,6 +218,13 @@ if(file_exist(trim(file))) then
     call read_data(trim(file), 'psg', psg(:,:,  nt), grid_domain, timelevel=nt)
     do ntr = 1,num_tracers
       tr_name = trim(tracer_attributes(ntr)%name)
+      if(.not. field_exist(trim(file), trim(tr_name))) then
+        ! tracer added since this restart was written: start it from zero
+        if(mpp_pe() == mpp_root_pe() .and. nt == 1) call error_mesg('atmosphere_init', &
+           'tracer '//trim(tr_name)//' not in '//trim(file)//'; initialising it to zero', NOTE)
+        grid_tracers(:,:,:,nt,ntr) = 0.0
+        cycle
+      endif
       call read_data(trim(file), trim(tr_name), grid_tracers(:,:,:,nt,ntr), grid_domain, timelevel=nt)
     enddo ! end loop over tracers
   enddo ! end loop over time levels
