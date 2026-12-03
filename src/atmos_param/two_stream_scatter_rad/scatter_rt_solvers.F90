@@ -29,7 +29,9 @@
 !!  - SW: F_toa is the incident flux on a horizontal surface          !!
 !!    (insolation = S*mu0); direct and diffuse downward fluxes are    !!
 !!    returned separately. The direct beam is the delta-scaled beam.  !!
-!!  - LW: the caller supplies B (= sigma T^4 / pi) at the levels.     !!
+!!  - LW: the caller supplies B (= sigma T^4 / pi) at the top and    !!
+!!    bottom of each layer (b_top, b_bot), linear in tau in between;  !!
+!!    B may jump across a level. (Originals: B at shared levels.)     !!
 !!                                                                    !!
 !! Port: Alex McGinty, Dec 2026.                                      !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -227,11 +229,11 @@ end subroutine sw_layer_rt
 ! LONGWAVE: Toon et al. (1989) two-stream, source function technique
 ! ==================================================================================
 
-subroutine lw_toon89_col(nlay, dtau_in, w_in, g_in, be, b_surf, flx_up, flx_down)
+subroutine lw_toon89_col(nlay, dtau_in, w_in, g_in, b_top, b_bot, b_surf, flx_up, flx_down)
 
 integer, intent(in) :: nlay
 real, dimension(nlay), intent(in)   :: dtau_in, w_in, g_in
-real, dimension(nlay+1), intent(in) :: be       ! B = sigma T^4 / pi at the levels
+real, dimension(nlay), intent(in)   :: b_top, b_bot  ! B = sigma T^4 / pi at the top and bottom of each layer
 real, intent(in) :: b_surf                      ! B(T_surf), black surface
 real, dimension(nlay+1), intent(out) :: flx_up, flx_down
 
@@ -269,10 +271,10 @@ do k = 1, nlay
   if (dtau(k) <= 1.0e-6) then
     ! optically thin layer: isothermal
     B1(k) = 0.0
-    B0(k) = 0.5*(be(k+1) + be(k))
+    B0(k) = 0.5*(b_top(k) + b_bot(k))
   else
-    B1(k) = (be(k+1) - be(k))/dtau(k)   ! linear in tau
-    B0(k) = be(k)
+    B1(k) = (b_bot(k) - b_top(k))/dtau(k)   ! linear in tau
+    B0(k) = b_top(k)
   end if
 end do
 
@@ -409,11 +411,11 @@ end subroutine dtridgl
 ! LONGWAVE: four-stream discrete-ordinate adding (4DDA)
 ! ==================================================================================
 
-subroutine lw_dda_col(nlay, dtau_in, w_in, g_in, be, b_surf, flx_up, flx_down)
+subroutine lw_dda_col(nlay, dtau_in, w_in, g_in, b_top, b_bot, b_surf, flx_up, flx_down)
 
 integer, intent(in) :: nlay
 real, dimension(nlay), intent(in)   :: dtau_in, w_in, g_in
-real, dimension(nlay+1), intent(in) :: be       ! B = sigma T^4 / pi at the levels
+real, dimension(nlay), intent(in)   :: b_top, b_bot  ! B = sigma T^4 / pi at the top and bottom of each layer
 real, intent(in) :: b_surf                      ! B(T_surf), black surface
 real, dimension(nlay+1), intent(out) :: flx_up, flx_down
 
@@ -475,7 +477,7 @@ do k = 1, nlay
       Wd(i,j) = pe_ - po_
     end do
   end do
-  call dda_layer_rt(dtau(k), w0(k), be(k), be(k+1), Ws, Wd, Imat, R(:,:,k), T(:,:,k), Eu(:,k), Ed(:,k))
+  call dda_layer_rt(dtau(k), w0(k), b_top(k), b_bot(k), Ws, Wd, Imat, R(:,:,k), T(:,:,k), Eu(:,k), Ed(:,k))
 end do
 
 ! upward pass. Lower boundary: black surface, no reflection, isotropic emission B(T_surf)

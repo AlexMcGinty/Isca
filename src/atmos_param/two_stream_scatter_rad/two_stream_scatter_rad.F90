@@ -73,8 +73,13 @@
 !!    vertical extinction optical depth (angular integration inside  !!
 !!    the solver): for pure absorption they approach exact grey      !!
 !!    transfer, i.e. the 'eddington' Guillot mapping, not 'hemi'.    !!
-!!    LW: Planck function linear in tau within each layer, from      !!
-!!    half-level temperatures interpolated in ln p; black surface.   !!
+!!    LW source: linear in tau within each layer, with layer mean    !!
+!!    B = sigma T_k^4/pi (each layer emits at its own temperature)   !!
+!!    and an MC-limited slope from the neighbouring layers; layers   !!
+!!    at local extrema and the top/bottom layers are isothermal.     !!
+!!    (Half-level interpolated T made the 2-dz mode unstable: a      !!
+!!    layer's emission then depends half on its neighbours.)         !!
+!!    Black surface.
 !!    * do_test_cloud: prescribed slab (test_cld_p_top/p_bot, tau,   !!
 !!      ssa per band, g = g_asym) with resolution-independent total  !!
 !!      tau, for solver comparisons (Scatter_thick_cloud_col.py).    !!
@@ -598,7 +603,7 @@ real ,dimension(size(q,1),size(q,2),size(q,3)) :: co2f
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: ext_tmp   ! extinction coefficient (abs + sca)
 real :: g_eff, ghat                                          ! delta-scaled g, ghat = ghat_factor*g_eff
 real, dimension(size(q,3))   :: g_col                        ! v1.7 solvers: per-layer asymmetry factor
-real, dimension(size(q,3)+1) :: t_half_col, b_half_col       ! v1.7 LW: half-level T and B = sigma T^4/pi
+real, dimension(size(q,3))   :: b_top_col, b_bot_col         ! v1.7 LW: B = sigma T^4/pi at layer top and bottom
 
 ! close-in insolation
 real :: ci_lat_f, ci_lat_d
@@ -906,7 +911,7 @@ pi_B = stefan * t * t * t * t
 
 if (lw_solver_flag /= SOLVER_CENTRED) then
 ! v1.7: Toon89 or DDA (scatter_rt_solvers). Unscaled optical properties go in; the
-! solver applies its own delta scaling. Planck function at half levels, linear in tau.
+! solver applies its own delta scaling. Layer-mean-preserving linear source (layer_source).
 lw_del_tau = 1 / grav * ext_tmp * (p_half(:,:,1:n) - p_half(:,:,2:n+1))   ! negative, as below
 lw_tau(:,:,n+1) = 0.0
 do k = 1, n
@@ -915,13 +920,12 @@ enddo
 g_col = g_asym
 do i = 1, (ie-is+1)
   do j = 1, (je-js+1)
-    call half_level_temperature(n, t(i,j,:), p_full(i,j,:), p_half(i,j,:), t_half_col)
-    b_half_col = stefan * t_half_col**4 / pi
+    call layer_source(n, pi_B(i,j,:)/pi, b_top_col, b_bot_col)
     if (lw_solver_flag == SOLVER_TOON89) then
-      call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_half_col, &
+      call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
                          pi_B_surf(i,j)/pi, lw_up(i,j,:), lw_down(i,j,:))
     else
-      call lw_dda_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_half_col, &
+      call lw_dda_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
                       pi_B_surf(i,j)/pi, lw_up(i,j,:), lw_down(i,j,:))
     endif
   enddo
@@ -1206,34 +1210,30 @@ end subroutine add_test_cloud
 
 ! ==================================================================================
 
-subroutine half_level_temperature(n, t_f, p_f, p_h, t_h)
-! v1.7: air temperature at the half levels for the linear-in-tau LW source.
-! Interior half levels: linear in ln p between the neighbouring full levels.
-! End points: ln T linear in ln p through the two nearest full levels (as
-! Exo-FMS_column_semigrey; stays positive), or T(1) at the top if p_half(1) = 0.
+subroutine layer_source(n, b, b_top, b_bot)
+! v1.7: LW source for the Toon89/DDA solvers, linear in tau within each layer.
+! The layer mean is the layer's own B = sigma T_k^4/pi, so every layer emits at its
+! own temperature (as in the centred solver) and the 2-dz mode is damped. The jump
+! across the layer, dB, is the MC-limited (monotonised central) slope from the
+! neighbouring layers: dB = minmod((d1+d2)/2, 2 d1, 2 d2), d1 = B_k - B_k-1,
+! d2 = B_k+1 - B_k. dB = 0 at local extrema and in the top and bottom layers.
+! In thick layers the slope gives the diffusion-limit flux; B may jump at levels.
 integer, intent(in) :: n
-real, dimension(n),   intent(in)  :: t_f, p_f
-real, dimension(n+1), intent(in)  :: p_h
-real, dimension(n+1), intent(out) :: t_h
+real, dimension(n), intent(in)  :: b
+real, dimension(n), intent(out) :: b_top, b_bot
 integer :: k
-real :: wgt
-
-if (n < 2) then
-  t_h = t_f(1)
-  return
-endif
-do k = 2, n
-  wgt = log(p_h(k)/p_f(k-1)) / log(p_f(k)/p_f(k-1))
-  t_h(k) = t_f(k-1) + wgt*(t_f(k) - t_f(k-1))
+real :: d1, d2, db
+b_top = b
+b_bot = b
+do k = 2, n-1
+  d1 = b(k) - b(k-1)
+  d2 = b(k+1) - b(k)
+  if (d1*d2 <= 0.0) cycle
+  db = sign(min(0.5*abs(d1 + d2), 2.0*abs(d1), 2.0*abs(d2)), d1)
+  b_top(k) = b(k) - 0.5*db
+  b_bot(k) = b(k) + 0.5*db
 enddo
-if (p_h(1) > 0.0) then
-  t_h(1) = t_f(1) * (t_f(1)/t_f(2))**(log(p_h(1)/p_f(1))/log(p_f(1)/p_f(2)))
-else
-  t_h(1) = t_f(1)
-endif
-t_h(n+1) = t_f(n) * (t_f(n)/t_f(n-1))**(log(p_h(n+1)/p_f(n))/log(p_f(n)/p_f(n-1)))
-
-end subroutine half_level_temperature
+end subroutine layer_source
 
 ! ==================================================================================
 
