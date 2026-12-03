@@ -405,6 +405,8 @@ if __name__ == '__main__':
         dt = a.dt or choose_dt(r['L'], r['tau_lw'])
         assert 86400 % dt == 0, 'dt_atmos must divide 86400'
         items.append((name, r, dt, a.days))
+    # longest first (cost ~ steps x (L + 40)), so the slow 640-level / dt = 1 s runs do not start last
+    items.sort(key=lambda it: -(86400 / it[2]) * (it[1]['L'] + 40))
     print(f'\n{len(items)} runs, {a.days} days each')
     if a.list or a.dry_run:
         for name, r, dt, _ in items:
