@@ -75,6 +75,9 @@
 !!    transfer, i.e. the 'eddington' Guillot mapping, not 'hemi'.    !!
 !!    LW: Planck function linear in tau within each layer, from      !!
 !!    half-level temperatures interpolated in ln p; black surface.   !!
+!!    * do_test_cloud: prescribed slab (test_cld_p_top/p_bot, tau,   !!
+!!      ssa per band, g = g_asym) with resolution-independent total  !!
+!!      tau, for solver comparisons (Scatter_thick_cloud_col.py).    !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -201,6 +204,19 @@ character(len=32) :: lw_solver = 'centred'   ! 'centred' | 'toon89' | 'dda'
 integer, parameter :: SOLVER_CENTRED = 0, SOLVER_ADDING = 1, SOLVER_TOON89 = 2, SOLVER_DDA = 3
 integer :: sw_solver_flag = SOLVER_CENTRED, lw_solver_flag = SOLVER_CENTRED
 
+! v1.7: prescribed test cloud for solver comparisons. Adds a slab of total vertical
+! extinction optical depth test_cld_tau_* spread uniformly in pressure between
+! test_cld_p_top and test_cld_p_bot (Pa). Each layer gets tau in proportion to its
+! pressure overlap with the slab, so the total is the same at any vertical resolution.
+! Cloud asymmetry factor = g_asym (the gas has omega = 0, so g_asym only acts here).
+logical :: do_test_cloud    = .false.
+real    :: test_cld_p_top   = 5.0e3
+real    :: test_cld_p_bot   = 1.5e4
+real    :: test_cld_tau_sw  = 0.0
+real    :: test_cld_tau_lw  = 0.0
+real    :: test_cld_ssa_sw  = 0.99
+real    :: test_cld_ssa_lw  = 0.5
+
 
 real, allocatable, dimension(:,:)   :: insolation, p2,  sw_tau_0 !s albedo now defined in mixed_layer_init
 real, allocatable, dimension(:,:)   :: pi_B_surf
@@ -243,7 +259,9 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            do_tl, do_closein, R_stellar, d_stellar, dt_rad, coszen_fixed, &
            two_stream_closure, ghat_factor, half_tau_diffuse, do_delta_scaling, &
            sw_two_stream_closure, lw_two_stream_closure, &
-           sw_solver, lw_solver
+           sw_solver, lw_solver, &
+           do_test_cloud, test_cld_p_top, test_cld_p_bot, test_cld_tau_sw, test_cld_tau_lw, &
+           test_cld_ssa_sw, test_cld_ssa_lw
 
 
 !==================================================================================
@@ -368,6 +386,17 @@ if ((sw_solver_flag /= SOLVER_CENTRED .or. lw_solver_flag /= SOLVER_CENTRED) .an
 endif
 if (mpp_pe() == 0) then
   write(*,'(a)') ' two_stream_scatter_rad: sw_solver = '//trim(sw_solver)//', lw_solver = '//trim(lw_solver)
+endif
+if (do_test_cloud) then
+  if (test_cld_p_bot <= test_cld_p_top .or. test_cld_p_top < 0.0) &
+    call error_mesg('two_stream_scatter_rad','test cloud needs 0 <= test_cld_p_top < test_cld_p_bot.', FATAL)
+  if (test_cld_tau_sw < 0.0 .or. test_cld_tau_lw < 0.0) &
+    call error_mesg('two_stream_scatter_rad','test_cld_tau_sw/lw must be >= 0.', FATAL)
+  if (test_cld_ssa_sw < 0.0 .or. test_cld_ssa_sw > 1.0 .or. test_cld_ssa_lw < 0.0 .or. test_cld_ssa_lw > 1.0) &
+    call error_mesg('two_stream_scatter_rad','test_cld_ssa_sw/lw must lie in [0, 1].', FATAL)
+  if (mpp_pe() == 0) write(*,'(a,2f10.1,a,2f9.3,a,2f7.4)') ' two_stream_scatter_rad: test cloud p (Pa) =', &
+       test_cld_p_top, test_cld_p_bot, '  tau sw, lw =', test_cld_tau_sw, test_cld_tau_lw, &
+       '  ssa sw, lw =', test_cld_ssa_sw, test_cld_ssa_lw
 endif
 
 if(dt_rad_avg .le. 0) dt_rad_avg = dt_real !s if dt_rad_avg is set to a value in nml then it will be used instead of dt_real
@@ -733,8 +762,9 @@ case(sw_GENERIC)
   ! Compute scattering coefficient (currently no contribution from carbon_conc, easily added though...)
   sw_scatter_coeff  = sw_sca_a + sw_sca_b * q 
   ! Compute absorption coefficient 
-  sw_abs_coeff = sw_abs_a + sw_abs_b*q 
-  ! Compute single scattering albedo 
+  sw_abs_coeff = sw_abs_a + sw_abs_b*q
+  if (do_test_cloud) call add_test_cloud(p_half, test_cld_tau_sw, test_cld_ssa_sw, sw_abs_coeff, sw_scatter_coeff)
+  ! Compute single scattering albedo
   ext_tmp = sw_abs_coeff + sw_scatter_coeff
   where(ext_tmp .ne. 0.0) 
     sw_ss_albedo = sw_scatter_coeff / ext_tmp
@@ -863,6 +893,7 @@ lw_ss_albedo     = 0.0
 lw_scatter_coeff  = lw_sca_a + lw_sca_b * q 
 ! Compute absorption coefficient 
 lw_abs_coeff = lw_abs_a + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
+if (do_test_cloud) call add_test_cloud(p_half, test_cld_tau_lw, test_cld_ssa_lw, lw_abs_coeff, lw_scatter_coeff)
 ! Compute single scattering albedo 
 ext_tmp = lw_abs_coeff + lw_scatter_coeff
 where (ext_tmp .ne. 0.0)
@@ -1153,6 +1184,25 @@ else
   g_out = g_asym
 endif
 end subroutine delta_scale
+
+! ==================================================================================
+
+subroutine add_test_cloud(p_h, tau_cld, ssa_cld, abs_coeff, sca_coeff)
+! v1.7: add the prescribed test-cloud slab to the absorption and scattering coefficients
+! (m^2/kg). Layer k gets Delta tau = tau_cld * overlap_k / (p_bot - p_top).
+real, intent(in), dimension(:,:,:)    :: p_h
+real, intent(in)                      :: tau_cld, ssa_cld
+real, intent(inout), dimension(:,:,:) :: abs_coeff, sca_coeff
+real, dimension(size(abs_coeff,1),size(abs_coeff,2)) :: ov, ext_add
+integer :: k
+if (tau_cld <= 0.0) return
+do k = 1, size(abs_coeff,3)
+  ov = max(0.0, min(p_h(:,:,k+1), test_cld_p_bot) - max(p_h(:,:,k), test_cld_p_top))
+  ext_add = tau_cld * grav / (test_cld_p_bot - test_cld_p_top) * ov / (p_h(:,:,k+1) - p_h(:,:,k))
+  sca_coeff(:,:,k) = sca_coeff(:,:,k) + ssa_cld * ext_add
+  abs_coeff(:,:,k) = abs_coeff(:,:,k) + (1.0 - ssa_cld) * ext_add
+enddo
+end subroutine add_test_cloud
 
 ! ==================================================================================
 
