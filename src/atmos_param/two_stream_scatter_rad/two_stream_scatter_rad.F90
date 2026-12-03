@@ -58,6 +58,23 @@
 !!    the diffuse coefficient is 2 (diffusivity 2), so a Frierson-   !!
 !!    style optical depth tau_F (diffusivity folded in) maps to      !!
 !!    lw_abs_a = (tau_F / 2) * g / p_ref.                            !!
+!!  - v1.7: thick-layer solvers from Exo-FMS_column_semigrey         !!
+!!    (E.K.H. Lee), in scatter_rt_solvers.F90:                       !!
+!!    * sw_solver = 'centred' (default, Pierrehumbert matrix) or     !!
+!!      'adding' (delta-Eddington adding).                           !!
+!!    * lw_solver = 'centred' (default), 'toon89' (Toon et al. 1989  !!
+!!      two-stream) or 'dda' (four-stream discrete-ordinate adding). !!
+!!    The new solvers use analytic layer solutions, so they stay     !!
+!!    stable for any layer Delta tau (the centred update oscillates  !!
+!!    for gamma1*Delta tau/2 > 1). They apply their own delta        !!
+!!    scaling and angular closure, so do_delta_scaling,              !!
+!!    *_two_stream_closure, gamma, gammaprime, ghat_factor and       !!
+!!    half_tau_diffuse do not affect them. Their tau is the true     !!
+!!    vertical extinction optical depth (angular integration inside  !!
+!!    the solver): for pure absorption they approach exact grey      !!
+!!    transfer, i.e. the 'eddington' Guillot mapping, not 'hemi'.    !!
+!!    LW: Planck function linear in tau within each layer, from      !!
+!!    half-level temperatures interpolated in ln p; black surface.   !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -83,6 +100,8 @@ module two_stream_scatter_rad_mod
 
    use interpolator_mod,      only: interpolate_type, interpolator_init, interpolator, ZERO, interpolator_end
 
+   use scatter_rt_solvers_mod, only: sw_adding_col, lw_toon89_col, lw_dda_col
+
 !==================================================================================
 implicit none
 private
@@ -90,7 +109,7 @@ private
 
 ! version information
 
-character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.6 2026/11/12$'
+character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.7 2026/12/03$'
 character(len=128) :: tag='Two-stream semi-gray atmosphere with scattering'
 
 
@@ -176,6 +195,12 @@ real    :: sw_gamma, sw_gammaprime, sw_ghat_factor
 real    :: lw_gamma, lw_gammaprime, lw_ghat_factor
 logical :: warned_ghat_sw = .false., warned_ghat_lw = .false.
 
+! v1.7: solver choice (see header). 'centred' keeps the v1.6 behaviour.
+character(len=32) :: sw_solver = 'centred'   ! 'centred' | 'adding'
+character(len=32) :: lw_solver = 'centred'   ! 'centred' | 'toon89' | 'dda'
+integer, parameter :: SOLVER_CENTRED = 0, SOLVER_ADDING = 1, SOLVER_TOON89 = 2, SOLVER_DDA = 3
+integer :: sw_solver_flag = SOLVER_CENTRED, lw_solver_flag = SOLVER_CENTRED
+
 
 real, allocatable, dimension(:,:)   :: insolation, p2,  sw_tau_0 !s albedo now defined in mixed_layer_init
 real, allocatable, dimension(:,:)   :: pi_B_surf
@@ -217,7 +242,8 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            sw_optical_depth, &
            do_tl, do_closein, R_stellar, d_stellar, dt_rad, coszen_fixed, &
            two_stream_closure, ghat_factor, half_tau_diffuse, do_delta_scaling, &
-           sw_two_stream_closure, lw_two_stream_closure
+           sw_two_stream_closure, lw_two_stream_closure, &
+           sw_solver, lw_solver
 
 
 !==================================================================================
@@ -315,6 +341,34 @@ if (mpp_pe() == 0) then
        '   do_delta_scaling =', do_delta_scaling
 endif
 if (g_asym <= -1.0 .or. g_asym >= 1.0) call error_mesg('two_stream_scatter_rad','g_asym must lie in (-1, 1).', FATAL)
+
+! v1.7 solver choice
+select case (uppercase(trim(sw_solver)))
+case ('CENTRED', 'CENTERED')
+  sw_solver_flag = SOLVER_CENTRED
+case ('ADDING')
+  sw_solver_flag = SOLVER_ADDING
+case default
+  call error_mesg('two_stream_scatter_rad','"'//trim(sw_solver)//'" is not a valid sw_solver (centred, adding).', FATAL)
+end select
+select case (uppercase(trim(lw_solver)))
+case ('CENTRED', 'CENTERED')
+  lw_solver_flag = SOLVER_CENTRED
+case ('TOON89', 'TOON')
+  lw_solver_flag = SOLVER_TOON89
+case ('DDA')
+  lw_solver_flag = SOLVER_DDA
+case default
+  call error_mesg('two_stream_scatter_rad','"'//trim(lw_solver)//'" is not a valid lw_solver (centred, toon89, dda).', FATAL)
+end select
+if ((sw_solver_flag /= SOLVER_CENTRED .or. lw_solver_flag /= SOLVER_CENTRED) .and. do_delta_scaling) then
+  call error_mesg('two_stream_scatter_rad', &
+       'sw_solver/lw_solver adding, toon89, dda apply their own delta scaling; do_delta_scaling only '// &
+       'affects bands using the centred solver.', NOTE)
+endif
+if (mpp_pe() == 0) then
+  write(*,'(a)') ' two_stream_scatter_rad: sw_solver = '//trim(sw_solver)//', lw_solver = '//trim(lw_solver)
+endif
 
 if(dt_rad_avg .le. 0) dt_rad_avg = dt_real !s if dt_rad_avg is set to a value in nml then it will be used instead of dt_real
 
@@ -514,6 +568,8 @@ logical :: used
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: co2f
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: ext_tmp   ! extinction coefficient (abs + sca)
 real :: g_eff, ghat                                          ! delta-scaled g, ghat = ghat_factor*g_eff
+real, dimension(size(q,3))   :: g_col                        ! v1.7 solvers: per-layer asymmetry factor
+real, dimension(size(q,3)+1) :: t_half_col, b_half_col       ! v1.7 LW: half-level T and B = sigma T^4/pi
 
 ! close-in insolation
 real :: ci_lat_f, ci_lat_d
@@ -682,7 +738,27 @@ case(sw_GENERIC)
   ext_tmp = sw_abs_coeff + sw_scatter_coeff
   where(ext_tmp .ne. 0.0) 
     sw_ss_albedo = sw_scatter_coeff / ext_tmp
-  endwhere 
+  endwhere
+
+  if (sw_solver_flag == SOLVER_ADDING) then
+  ! v1.7: delta-Eddington adding (scatter_rt_solvers). Unscaled optical properties
+  ! go in; the solver applies delta-Eddington itself. Stable for any layer tau.
+  sw_del_tau = 1 / grav * ext_tmp * (p_half(:,:,1:n) - p_half(:,:,2:n+1))   ! negative, as below
+  sw_tau(:,:,n+1) = 0.0
+  do k = 1, n
+    sw_tau(:,:,n+1-k) = sw_tau(:,:,n+2-k) - sw_del_tau(:,:,n+1-k)
+  enddo
+  g_col = g_asym
+  do i = 1, (ie-is+1)
+    do j = 1, (je-js+1)
+      call sw_adding_col(n, -sw_del_tau(i,j,:), sw_ss_albedo(i,j,:), g_col, coszen(i,j), &
+                         insolation(i,j), albedo(i,j), sw_down_direct(i,j,:), sw_down(i,j,:), sw_up(i,j,:))
+      ! flush a negligible beam to zero (avoids slow denormal arithmetic downstream)
+      where (sw_down_direct(i,j,:) < 1.e-20*insolation(i,j)) sw_down_direct(i,j,:) = 0.0
+    enddo
+  enddo
+
+  else  ! centred solver (v1.6)
   ! delta-Eddington scaling (forward peak treated as unscattered)
   call delta_scale(ext_tmp, sw_ss_albedo, g_eff)
   ghat = sw_ghat_factor * g_eff
@@ -751,12 +827,13 @@ case(sw_GENERIC)
                            sw_gammaplus(i,j,:), sw_gammaminus(i,j,:), &
                            sw_up(i,j,:), sw_down(i,j,:)) ! zero contribution from in-atmosphere emission (see above)
                            ! tau_fac = 1 (Eq. 5.30) or 0.5 (v1.4 legacy, half_tau_diffuse); diffuse streams only
-      endif 
-    
-    enddo
-  enddo 
+      endif
 
-end select 
+    enddo
+  enddo
+  endif ! sw_solver_flag
+
+end select
 
 
 ! =================================================================================
@@ -788,9 +865,38 @@ lw_scatter_coeff  = lw_sca_a + lw_sca_b * q
 lw_abs_coeff = lw_abs_a + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
 ! Compute single scattering albedo 
 ext_tmp = lw_abs_coeff + lw_scatter_coeff
-where (ext_tmp .ne. 0.0) 
+where (ext_tmp .ne. 0.0)
   lw_ss_albedo = lw_scatter_coeff / ext_tmp
-endwhere 
+endwhere
+
+! Black body radiation (pi_B_surf is also the lwup_sfc diagnostic)
+pi_B_surf = stefan * t_surf * t_surf * t_surf * t_surf
+pi_B = stefan * t * t * t * t
+
+if (lw_solver_flag /= SOLVER_CENTRED) then
+! v1.7: Toon89 or DDA (scatter_rt_solvers). Unscaled optical properties go in; the
+! solver applies its own delta scaling. Planck function at half levels, linear in tau.
+lw_del_tau = 1 / grav * ext_tmp * (p_half(:,:,1:n) - p_half(:,:,2:n+1))   ! negative, as below
+lw_tau(:,:,n+1) = 0.0
+do k = 1, n
+  lw_tau(:,:,n+1-k) = lw_tau(:,:,n+2-k) - lw_del_tau(:,:,n+1-k)
+enddo
+g_col = g_asym
+do i = 1, (ie-is+1)
+  do j = 1, (je-js+1)
+    call half_level_temperature(n, t(i,j,:), p_full(i,j,:), p_half(i,j,:), t_half_col)
+    b_half_col = stefan * t_half_col**4 / pi
+    if (lw_solver_flag == SOLVER_TOON89) then
+      call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_half_col, &
+                         pi_B_surf(i,j)/pi, lw_up(i,j,:), lw_down(i,j,:))
+    else
+      call lw_dda_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_half_col, &
+                      pi_B_surf(i,j)/pi, lw_up(i,j,:), lw_down(i,j,:))
+    endif
+  enddo
+enddo
+
+else  ! centred solver (v1.6)
 ! delta-Eddington scaling (no effect when lw_ss_albedo = 0)
 call delta_scale(ext_tmp, lw_ss_albedo, g_eff)
 ghat = lw_ghat_factor * g_eff
@@ -821,10 +927,6 @@ do k = 1, n
   lw_gammaminus(:,:,k) = 0.5*lw_ss_albedo(:,:,k)
 enddo 
 
-! Compute black body radiation for longwave 
-pi_B_surf = stefan * t_surf * t_surf * t_surf * t_surf
-pi_B = stefan * t * t * t * t
-
 do i = 1, (ie-is+1)
   do j = 1, (je-js+1)
   call two_stream_solver(n, 0.0, 1.0, pi_B_surf(i,j), &
@@ -836,7 +938,8 @@ do i = 1, (ie-is+1)
   ! zero contribution from direct solar beam 
   ! tau_fac = 1 (Eq. 5.30) or 0.5 (v1.4 legacy, half_tau_diffuse)
   enddo
-enddo 
+enddo
+endif ! lw_solver_flag
 
 
 ! =================================================================================
@@ -1050,6 +1153,37 @@ else
   g_out = g_asym
 endif
 end subroutine delta_scale
+
+! ==================================================================================
+
+subroutine half_level_temperature(n, t_f, p_f, p_h, t_h)
+! v1.7: air temperature at the half levels for the linear-in-tau LW source.
+! Interior half levels: linear in ln p between the neighbouring full levels.
+! End points: ln T linear in ln p through the two nearest full levels (as
+! Exo-FMS_column_semigrey; stays positive), or T(1) at the top if p_half(1) = 0.
+integer, intent(in) :: n
+real, dimension(n),   intent(in)  :: t_f, p_f
+real, dimension(n+1), intent(in)  :: p_h
+real, dimension(n+1), intent(out) :: t_h
+integer :: k
+real :: wgt
+
+if (n < 2) then
+  t_h = t_f(1)
+  return
+endif
+do k = 2, n
+  wgt = log(p_h(k)/p_f(k-1)) / log(p_f(k)/p_f(k-1))
+  t_h(k) = t_f(k-1) + wgt*(t_f(k) - t_f(k-1))
+enddo
+if (p_h(1) > 0.0) then
+  t_h(1) = t_f(1) * (t_f(1)/t_f(2))**(log(p_h(1)/p_f(1))/log(p_f(1)/p_f(2)))
+else
+  t_h(1) = t_f(1)
+endif
+t_h(n+1) = t_f(n) * (t_f(n)/t_f(n-1))**(log(p_h(n+1)/p_f(n))/log(p_f(n)/p_f(n-1)))
+
+end subroutine half_level_temperature
 
 ! ==================================================================================
 
