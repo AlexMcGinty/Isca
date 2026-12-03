@@ -46,6 +46,11 @@ Usage
   python Scatter_thick_cloud_col.py --jobs 8           # everything
   python Scatter_thick_cloud_col.py --only vthick --jobs 4
   python Scatter_thick_cloud_col.py --levels 40 80 160 320 --only thick_C
+  python Scatter_thick_cloud_col.py --skip-done --jobs 8   # rerun only missing / failed runs
+Only one batch may run at a time: all batches share the build directory and the
+experiment run directories, so a second batch recompiles the executable under the
+first and empties its run directories. A lock file in $GFDL_DATA enforces this
+(--force removes a stale lock left by a batch that was killed).
 Analyse with Check_thick_cloud_col.py.
 
 Cloud single-scattering albedo and g are placeholders (MgSiO3-like: strongly
@@ -56,7 +61,10 @@ not depend on the exact values.
 
 import argparse
 import copy
+import glob
 import multiprocessing as mp
+import os
+import socket
 import numpy as np
 
 try:
@@ -311,6 +319,37 @@ def namelist(r, dt):
     }
 
 
+def is_done(name, days):
+    """True if the final segment's output exists in $GFDL_DATA."""
+    n_seg = max(1, days // min(DAYS_PER_SEGMENT, days))
+    data = os.environ.get('GFDL_DATA', '')
+    return os.path.exists(os.path.join(data, name, f'run{n_seg:04d}', 'atmos_daily.nc'))
+
+
+LOCK = os.path.join(os.environ.get('GFDL_DATA', '.'), 'toi561b_thickcld.lock')
+
+
+def take_lock(force):
+    if force and os.path.exists(LOCK):
+        os.remove(LOCK)
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        with open(LOCK) as f:
+            owner = f.read().strip()
+        raise SystemExit(f'Another batch holds {LOCK} ({owner}). Stop it first, or use --force '
+                         f'if it is dead. Two batches share the build and run directories.')
+    os.write(fd, f'host {socket.gethostname()} pid {os.getpid()}\n'.encode())
+    os.close(fd)
+
+
+def release_lock():
+    try:
+        os.remove(LOCK)
+    except FileNotFoundError:
+        pass
+
+
 def run_one(item):
     """Run one experiment; a crash (e.g. a centred run going unstable) is reported, not raised,
     so the rest of the batch continues. Check_thick_cloud_col.py lists failed / missing runs."""
@@ -348,12 +387,19 @@ if __name__ == '__main__':
     ap.add_argument('--jobs', type=int, default=1, help='runs in parallel (single-column runs)')
     ap.add_argument('--dry-run', action='store_true', help='print the preflight table and stop')
     ap.add_argument('--list', action='store_true', help='list run names and stop')
+    ap.add_argument('--skip-done', action='store_true',
+                    help='skip runs whose final segment output already exists in $GFDL_DATA')
+    ap.add_argument('--force', action='store_true', help='remove a stale batch lock')
     a = ap.parse_args()
 
     preflight(sorted(a.levels))
     runs = all_runs(sorted(a.levels))
     if a.only:
         runs = {k: v for k, v in runs.items() if any(s in k for s in a.only)}
+    if a.skip_done:
+        done = [k for k in runs if is_done(k, a.days)]
+        runs = {k: v for k, v in runs.items() if k not in done}
+        print(f'skipping {len(done)} completed runs')
     items = []
     for name, r in runs.items():
         dt = a.dt or choose_dt(r['L'], r['tau_lw'])
@@ -365,11 +411,15 @@ if __name__ == '__main__':
             print(f'  {name:36s} dt = {dt:2d} s')
         raise SystemExit
 
-    cb.compile()
-    if a.jobs > 1:
-        with mp.Pool(a.jobs) as pool:
-            for name in pool.imap_unordered(run_one, items):
-                print('done', name, flush=True)
-    else:
-        for it in items:
-            print('done', run_one(it), flush=True)
+    take_lock(a.force)
+    try:
+        cb.compile()
+        if a.jobs > 1:
+            with mp.Pool(a.jobs) as pool:
+                for name in pool.imap_unordered(run_one, items):
+                    print('done', name, flush=True)
+        else:
+            for it in items:
+                print('done', run_one(it), flush=True)
+    finally:
+        release_lock()
