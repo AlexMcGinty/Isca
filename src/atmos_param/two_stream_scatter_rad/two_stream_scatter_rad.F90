@@ -83,6 +83,32 @@
 !!    * do_test_cloud: prescribed slab (test_cld_p_top/p_bot, tau,   !!
 !!      ssa per band, g = g_asym) with resolution-independent total  !!
 !!      tau, for solver comparisons (Scatter_thick_cloud_col.py).    !!
+!!  - v1.8: condensate clouds (port of the two_stream_gray_rad       !!
+!!    scheme, same cld_* namelist names and defaults):               !!
+!!    * do_cld_condensation: Tcond = cld_B / (cld_A                  !!
+!!      - cld_p_coeff log10(P_bar) - cld_mh_coeff log10(cld_mh)),    !!
+!!      default MgSiO3 (Roman & Rauscher 2019); cld_cond_flag = 1    !!
+!!      where T < Tcond. P is the half-level mean, as in the grey    !!
+!!      module, so the flags match it exactly.                       !!
+!!    * cld_extent 'none' | 'thick' (base up to cld_thick_ptop) |    !!
+!!      'thin' (base up cld_thin_nscale scale heights) -> cld_flag.  !!
+!!    * do_cld_lw_opacity / do_cld_sw_opacity: per cloudy layer      !!
+!!      tau = 3 m_g Q f_cond / (4 r rho), m_g = (dP/g) x_gas         !!
+!!      mu_gas/mu_atm, mu_atm = R*/rdgas (R&R 2019 Eqs. 1-2).        !!
+!!    * Per-layer optics: the gas part stays a + b q; the cloud      !!
+!!      layer tau is added as extinction tau g / dP, split into      !!
+!!      scattering cld_ssa_* and absorption (1 - cld_ssa_*).         !!
+!!      Defaults cld_ssa = 0 (pure absorber, the grey-cloud case).   !!
+!!    * Per-layer asymmetry factor for the v1.7 solvers: g = sum of  !!
+!!      g_i sca_i / sum sca_i, gas and test cloud g_i = g_asym,      !!
+!!      condensate cloud g_i = cld_g_*. Without condensate cloud     !!
+!!      opacity g_col = g_asym exactly (v1.7 results unchanged).     !!
+!!      The centred solver keeps one g per band, so a scattering     !!
+!!      cloud with cld_g_* /= g_asym on a centred band is FATAL.     !!
+!!    * cld_sw_reflection and cld_toa_albedo are not ported: the     !!
+!!      cloud scatters in the solver instead.                        !!
+!!    * Diagnostics: cld_tcond, cld_cond_flag, cld_flag,             !!
+!!      cld_p_cbase, cld_p_ctop, cld_mgas, cld_tau_lw, cld_tau_sw.   !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -97,7 +123,7 @@ module two_stream_scatter_rad_mod
                                     NOTE, FATAL,  uppercase
 
    use constants_mod,         only: stefan, cp_air, grav, pstd_mks, pstd_mks_earth, &
-                                    seconds_per_sol, orbital_period, radius
+                                    seconds_per_sol, orbital_period, radius, rdgas
 
    use    diag_manager_mod,   only: register_diag_field, send_data
 
@@ -117,7 +143,7 @@ private
 
 ! version information
 
-character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.7 2026/12/03$'
+character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.8 2026/12/04$'
 character(len=128) :: tag='Two-stream semi-gray atmosphere with scattering'
 
 
@@ -222,6 +248,58 @@ real    :: test_cld_tau_lw  = 0.0
 real    :: test_cld_ssa_sw  = 0.99
 real    :: test_cld_ssa_lw  = 0.5
 
+! ---------------------------------------------------------------------------------
+! v1.8: condensate cloud scheme, ported from two_stream_gray_rad (same names and
+! defaults; default condensation curve = MgSiO3, Roman & Rauscher 2019)
+! ---------------------------------------------------------------------------------
+character(len=32) :: cld_species = 'MgSiO3'  ! label only (log messages, diag long names)
+
+! condensation curve: Tcond = cld_B / (cld_A - cld_p_coeff*log10(P_bar) - cld_mh_coeff*log10(cld_mh))
+logical :: do_cld_condensation = .false.
+real    :: cld_mh       = 100.0    ! non-log metallicity relative to solar
+real    :: cld_A        = 13.43    ! intercept (MgSiO3)
+real    :: cld_B        = 28665.0  ! slope in 1/T, K (MgSiO3)
+real    :: cld_p_coeff  = 1.0      ! coefficient on log10(P_bar)
+real    :: cld_mh_coeff = 1.0      ! coefficient on log10(cld_mh)
+real, parameter :: pa_per_bar = 1.0e5
+
+! cloud vertical extent (applied to cld_flag, which sets the cloud opacity)
+!   'none'  : every cell with T < Tcond is cloudy
+!   'thick' : from the deepest T < Tcond level up to cld_thick_ptop
+!   'thin'  : from the deepest T < Tcond level up cld_thin_nscale pressure
+!             scale heights, i.e. to p_base * exp(-cld_thin_nscale)
+character(len=16) :: cld_extent = 'none'
+real    :: cld_thick_ptop  = 100.0   ! Pa (1 mbar), cloud top for 'thick'
+real    :: cld_thin_nscale = 1.0     ! scale heights above cloud base for 'thin'
+integer, parameter :: CLD_EXT_NONE = 0, CLD_EXT_THICK = 1, CLD_EXT_THIN = 2
+integer :: cld_ext = CLD_EXT_NONE
+
+! cloud optical depth (Roman & Rauscher 2019, ApJ 872, 1, Eqs. 1-2)
+logical :: do_cld_lw_opacity = .false.
+logical :: do_cld_sw_opacity = .false.
+real    :: cld_x_gas    = 0.0     ! mole fraction of the condensible gas (chi_g)
+real    :: cld_mu_gas   = 100.39  ! molecular weight of the condensible species, g/mol (MgSiO3)
+real    :: cld_Q_lw_eff = 0.01    ! particle extinction efficiency, LW (Q_e,LW)
+real    :: cld_Q_sw_eff = 0.01    ! particle extinction efficiency, SW (Q_e,SW)
+real    :: cld_f_cond   = 0.1     ! fraction of the condensible gas that forms condensate
+real    :: cld_r_part   = 0.2e-6  ! particle radius, m
+real    :: cld_rho_part = 3200.0  ! particle density, kg/m^3 (MgSiO3, R&R 2019 Table 2)
+
+! cloud single-scattering albedo and asymmetry factor per band. The cloud layer tau
+! (extinction) is split into scattering cld_ssa_* tau and absorption (1 - cld_ssa_*) tau.
+! Defaults: pure absorber (reproduces the grey cloud opacity).
+real    :: cld_ssa_sw = 0.0
+real    :: cld_ssa_lw = 0.0
+real    :: cld_g_sw   = 0.0
+real    :: cld_g_lw   = 0.0
+
+! universal gas constant, J/(kmol K); mu_atm = universal_gas_const / rdgas
+real, parameter :: universal_gas_const = 8314.4621
+
+real, allocatable, dimension(:,:,:) :: tcond_cld, cld_flag, cld_cond_flag
+real, allocatable, dimension(:,:,:) :: mgas_cld, tau_lw_cld, tau_sw_cld
+real, allocatable, dimension(:,:)   :: p_cbase_cld, p_ctop_cld   ! Pa, 0 if cloud-free
+
 
 real, allocatable, dimension(:,:)   :: insolation, p2,  sw_tau_0 !s albedo now defined in mixed_layer_init
 real, allocatable, dimension(:,:)   :: pi_B_surf
@@ -266,7 +344,13 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            sw_two_stream_closure, lw_two_stream_closure, &
            sw_solver, lw_solver, &
            do_test_cloud, test_cld_p_top, test_cld_p_bot, test_cld_tau_sw, test_cld_tau_lw, &
-           test_cld_ssa_sw, test_cld_ssa_lw
+           test_cld_ssa_sw, test_cld_ssa_lw, &
+           cld_species, &
+           do_cld_condensation, cld_mh, cld_A, cld_B, cld_p_coeff, cld_mh_coeff, &
+           cld_extent, cld_thick_ptop, cld_thin_nscale, &
+           do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
+           cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
+           cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw
 
 
 !==================================================================================
@@ -277,7 +361,9 @@ integer :: id_olr, id_swdn_sfc, id_swdn_toa, id_swup_toa, &
            id_lwup_sfc, id_tdt_rad, id_tdt_solar, id_flux_rad, id_flux_lw, &
            id_flux_sw, id_coszen, id_fracsun, &
            id_flux_lw_up, id_flux_lw_down, id_flux_sw_up, id_flux_sw_down, &
-           id_flux_sw_down_direct, id_co2
+           id_flux_sw_down_direct, id_co2, &
+           id_tcond_cld, id_cld_cond_flag, id_cld_flag, id_p_cbase_cld, id_p_ctop_cld, &
+           id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld
 
 character(len=18), parameter :: mod_name = 'two_stream_scatter'
 
@@ -404,6 +490,56 @@ if (do_test_cloud) then
        '  ssa sw, lw =', test_cld_ssa_sw, test_cld_ssa_lw
 endif
 
+! v1.8 condensate clouds
+if (do_cld_condensation) then
+  if (cld_mh <= 0.0) call error_mesg('two_stream_scatter_rad','cld_mh must be positive (non-log metallicity).', FATAL)
+  if (cld_B <= 0.0)  call error_mesg('two_stream_scatter_rad','cld_B must be positive.', FATAL)
+endif
+select case (uppercase(trim(cld_extent)))
+case ('NONE')
+  cld_ext = CLD_EXT_NONE
+case ('THICK')
+  cld_ext = CLD_EXT_THICK
+case ('THIN')
+  cld_ext = CLD_EXT_THIN
+case default
+  call error_mesg('two_stream_scatter_rad','cld_extent must be "none", "thick" or "thin".', FATAL)
+end select
+if (cld_ext /= CLD_EXT_NONE .and. .not. do_cld_condensation) &
+  call error_mesg('two_stream_scatter_rad','cld_extent /= "none" requires do_cld_condensation = .true.', FATAL)
+if (cld_thick_ptop <= 0.0 .or. cld_thin_nscale <= 0.0) &
+  call error_mesg('two_stream_scatter_rad','cld_thick_ptop and cld_thin_nscale must be positive.', FATAL)
+if ((do_cld_lw_opacity .or. do_cld_sw_opacity) .and. .not. do_cld_condensation) &
+  call error_mesg('two_stream_scatter_rad','do_cld_lw_opacity/do_cld_sw_opacity require do_cld_condensation = .true.', FATAL)
+if (do_cld_sw_opacity .and. uppercase(trim(sw_optical_depth)) /= 'GENERIC') &
+  call error_mesg('two_stream_scatter_rad','do_cld_sw_opacity requires sw_optical_depth = "generic".', FATAL)
+if (do_cld_lw_opacity .or. do_cld_sw_opacity) then
+  if (cld_r_part <= 0.0 .or. cld_rho_part <= 0.0 .or. cld_mu_gas <= 0.0) &
+    call error_mesg('two_stream_scatter_rad','cld_r_part, cld_rho_part and cld_mu_gas must be positive.', FATAL)
+  if (cld_Q_lw_eff < 0.0 .or. cld_Q_sw_eff < 0.0) &
+    call error_mesg('two_stream_scatter_rad','cld_Q_lw_eff and cld_Q_sw_eff must be non-negative.', FATAL)
+  if (cld_x_gas < 0.0 .or. cld_f_cond < 0.0 .or. cld_f_cond > 1.0) &
+    call error_mesg('two_stream_scatter_rad','cld_x_gas must be non-negative and cld_f_cond must be in [0,1].', FATAL)
+  if (rdgas <= 0.0) &
+    call error_mesg('two_stream_scatter_rad','rdgas must be positive (mean molecular weight for the cloud opacity).', FATAL)
+  if (cld_ssa_sw < 0.0 .or. cld_ssa_sw > 1.0 .or. cld_ssa_lw < 0.0 .or. cld_ssa_lw > 1.0) &
+    call error_mesg('two_stream_scatter_rad','cld_ssa_sw/lw must lie in [0, 1].', FATAL)
+  if (cld_g_sw <= -1.0 .or. cld_g_sw >= 1.0 .or. cld_g_lw <= -1.0 .or. cld_g_lw >= 1.0) &
+    call error_mesg('two_stream_scatter_rad','cld_g_sw/lw must lie in (-1, 1).', FATAL)
+endif
+! the centred solver has one g per band (g_asym); a scattering cloud with another g needs a v1.7 solver
+if (do_cld_sw_opacity .and. sw_solver_flag == SOLVER_CENTRED .and. cld_ssa_sw > 0.0 .and. cld_g_sw /= g_asym) &
+  call error_mesg('two_stream_scatter_rad','scattering SW cloud with cld_g_sw /= g_asym needs sw_solver = "adding".', FATAL)
+if (do_cld_lw_opacity .and. lw_solver_flag == SOLVER_CENTRED .and. cld_ssa_lw > 0.0 .and. cld_g_lw /= g_asym) &
+  call error_mesg('two_stream_scatter_rad','scattering LW cloud with cld_g_lw /= g_asym needs lw_solver = "dda" or "toon89".', FATAL)
+if (do_cld_condensation .and. mpp_pe() == 0) then
+  write(*,'(a)') ' two_stream_scatter_rad: '//trim(cld_species)//' clouds, extent '//trim(cld_extent)
+  if (do_cld_sw_opacity) write(*,'(a,3f9.4)') ' two_stream_scatter_rad: cloud SW Q, ssa, g =', &
+       cld_Q_sw_eff, cld_ssa_sw, cld_g_sw
+  if (do_cld_lw_opacity) write(*,'(a,3f9.4)') ' two_stream_scatter_rad: cloud LW Q, ssa, g =', &
+       cld_Q_lw_eff, cld_ssa_lw, cld_g_lw
+endif
+
 if(dt_rad_avg .le. 0) dt_rad_avg = dt_real !s if dt_rad_avg is set to a value in nml then it will be used instead of dt_real
 
 if (dt_rad > 0.0) then
@@ -481,6 +617,21 @@ allocate (toa_sw_in        (ie-is+1, je-js+1))
 allocate (toa_sw_out       (ie-is+1, je-js+1))
 allocate (coszen           (ie-is+1, je-js+1))
 allocate (fracsun          (ie-is+1, je-js+1)) !jp from astronomy.f90 : fraction of sun on surface
+
+if (do_cld_condensation) then
+  allocate (tcond_cld      (ie-is+1, je-js+1, num_levels))
+  allocate (cld_flag       (ie-is+1, je-js+1, num_levels))
+  allocate (cld_cond_flag  (ie-is+1, je-js+1, num_levels))
+  allocate (p_cbase_cld    (ie-is+1, je-js+1))
+  allocate (p_ctop_cld     (ie-is+1, je-js+1))
+endif
+if (do_cld_lw_opacity .or. do_cld_sw_opacity) then
+  allocate (mgas_cld       (ie-is+1, je-js+1, num_levels))
+  allocate (tau_lw_cld     (ie-is+1, je-js+1, num_levels))
+  allocate (tau_sw_cld     (ie-is+1, je-js+1, num_levels))
+  tau_lw_cld = 0.0
+  tau_sw_cld = 0.0
+endif
 
 
 !-----------------------------------------------------------------------
@@ -575,6 +726,40 @@ allocate (fracsun          (ie-is+1, je-js+1)) !jp from astronomy.f90 : fraction
                  'co2 concentration', &
                  'ppmv', missing_value=missing_value      )
 
+    ! v1.8 condensate cloud diagnostics (same names as two_stream_gray_rad)
+    id_tcond_cld = &
+    register_diag_field ( mod_name, 'cld_tcond', axes(1:3), Time, &
+               trim(cld_species)//' condensation temperature', &
+               'K', missing_value=missing_value               )
+    id_cld_cond_flag = &
+    register_diag_field ( mod_name, 'cld_cond_flag', axes(1:3), Time, &
+               trim(cld_species)//' condensation flag before vertical-extent limit (1 where T < Tcond)', &
+               'none', missing_value=missing_value            )
+    id_cld_flag = &
+    register_diag_field ( mod_name, 'cld_flag', axes(1:3), Time, &
+               trim(cld_species)//' cloud flag after vertical-extent limit (used by radiation)', &
+               'none', missing_value=missing_value            )
+    id_p_cbase_cld = &
+    register_diag_field ( mod_name, 'cld_p_cbase', axes(1:2), Time, &
+               trim(cld_species)//' cloud base pressure (0 if cloud-free)', &
+               'Pa', missing_value=missing_value              )
+    id_p_ctop_cld = &
+    register_diag_field ( mod_name, 'cld_p_ctop', axes(1:2), Time, &
+               trim(cld_species)//' cloud top pressure (0 if cloud-free)', &
+               'Pa', missing_value=missing_value              )
+    id_mgas_cld = &
+    register_diag_field ( mod_name, 'cld_mgas', axes(1:3), Time, &
+               'Mass of condensible gas ('//trim(cld_species)//' cloud) per unit area in cloudy cells', &
+               'kg/m2', missing_value=missing_value            )
+    id_tau_lw_cld = &
+    register_diag_field ( mod_name, 'cld_tau_lw', axes(1:3), Time, &
+               trim(cld_species)//' cloud LW extinction optical depth per layer', &
+               'none', missing_value=missing_value            )
+    id_tau_sw_cld = &
+    register_diag_field ( mod_name, 'cld_tau_sw', axes(1:3), Time, &
+               trim(cld_species)//' cloud SW extinction optical depth per layer', &
+               'none', missing_value=missing_value            )
+
 return
 end subroutine two_stream_scatter_rad_init
 
@@ -603,6 +788,8 @@ real ,dimension(size(q,1),size(q,2),size(q,3)) :: co2f
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: ext_tmp   ! extinction coefficient (abs + sca)
 real :: g_eff, ghat                                          ! delta-scaled g, ghat = ghat_factor*g_eff
 real, dimension(size(q,3))   :: g_col                        ! v1.7 solvers: per-layer asymmetry factor
+real ,dimension(size(q,1),size(q,2),size(q,3)) :: gsca      ! v1.8: sum of g_i * sca_i (per-layer g numerator)
+logical :: use_g_lay                                         ! v1.8: per-layer g needed in this band
 real, dimension(size(q,3))   :: b_top_col, b_bot_col         ! v1.7 LW: B = sigma T^4/pi at layer top and bottom
 
 ! close-in insolation
@@ -723,7 +910,13 @@ end if
 
 
 ! =================================================================================
-! COMPUTE SHORTWAVE RADIATION 
+! v1.8 CONDENSATE CLOUDS: flags from the current T, then per-layer optical depths
+if (do_cld_condensation) call cld_condensation(p_half, t, Time_diag)
+if (do_cld_lw_opacity .or. do_cld_sw_opacity) call cld_opacity(p_half, Time_diag)
+
+
+! =================================================================================
+! COMPUTE SHORTWAVE RADIATION
 
 ! zero fluxes before starting 
 sw_down_direct = 0.0
@@ -769,6 +962,12 @@ case(sw_GENERIC)
   ! Compute absorption coefficient 
   sw_abs_coeff = sw_abs_a + sw_abs_b*q
   if (do_test_cloud) call add_test_cloud(p_half, test_cld_tau_sw, test_cld_ssa_sw, sw_abs_coeff, sw_scatter_coeff)
+  ! v1.8: condensate cloud, per layer. Gas and test cloud scatter with g_asym, the cloud with cld_g_sw.
+  use_g_lay = do_cld_sw_opacity
+  if (use_g_lay) then
+    gsca = g_asym * sw_scatter_coeff
+    call add_cloud_optics(p_half, tau_sw_cld, cld_ssa_sw, cld_g_sw, sw_abs_coeff, sw_scatter_coeff, gsca)
+  endif
   ! Compute single scattering albedo
   ext_tmp = sw_abs_coeff + sw_scatter_coeff
   where(ext_tmp .ne. 0.0) 
@@ -786,6 +985,7 @@ case(sw_GENERIC)
   g_col = g_asym
   do i = 1, (ie-is+1)
     do j = 1, (je-js+1)
+      if (use_g_lay) call layer_g(gsca(i,j,:), sw_scatter_coeff(i,j,:), g_col)
       call sw_adding_col(n, -sw_del_tau(i,j,:), sw_ss_albedo(i,j,:), g_col, coszen(i,j), &
                          insolation(i,j), albedo(i,j), sw_down_direct(i,j,:), sw_down(i,j,:), sw_up(i,j,:))
       ! flush a negligible beam to zero (avoids slow denormal arithmetic downstream)
@@ -899,7 +1099,13 @@ lw_scatter_coeff  = lw_sca_a + lw_sca_b * q
 ! Compute absorption coefficient 
 lw_abs_coeff = lw_abs_a + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
 if (do_test_cloud) call add_test_cloud(p_half, test_cld_tau_lw, test_cld_ssa_lw, lw_abs_coeff, lw_scatter_coeff)
-! Compute single scattering albedo 
+! v1.8: condensate cloud, per layer. Gas and test cloud scatter with g_asym, the cloud with cld_g_lw.
+use_g_lay = do_cld_lw_opacity
+if (use_g_lay) then
+  gsca = g_asym * lw_scatter_coeff
+  call add_cloud_optics(p_half, tau_lw_cld, cld_ssa_lw, cld_g_lw, lw_abs_coeff, lw_scatter_coeff, gsca)
+endif
+! Compute single scattering albedo
 ext_tmp = lw_abs_coeff + lw_scatter_coeff
 where (ext_tmp .ne. 0.0)
   lw_ss_albedo = lw_scatter_coeff / ext_tmp
@@ -920,6 +1126,7 @@ enddo
 g_col = g_asym
 do i = 1, (ie-is+1)
   do j = 1, (je-js+1)
+    if (use_g_lay) call layer_g(gsca(i,j,:), lw_scatter_coeff(i,j,:), g_col)
     call layer_source(n, pi_B(i,j,:)/pi, b_top_col, b_bot_col)
     if (lw_solver_flag == SOLVER_TOON89) then
       call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
@@ -1138,7 +1345,10 @@ subroutine two_stream_scatter_rad_end
   deallocate (toa_sw_in        )
   deallocate (toa_sw_out       )
   deallocate (coszen           )
-  deallocate (fracsun          ) 
+  deallocate (fracsun          )
+
+  if (do_cld_condensation) deallocate (tcond_cld, cld_flag, cld_cond_flag, p_cbase_cld, p_ctop_cld)
+  if (do_cld_lw_opacity .or. do_cld_sw_opacity) deallocate (mgas_cld, tau_lw_cld, tau_sw_cld)
 
 if(do_read_co2)call interpolator_end(co2_interp)
 
@@ -1207,6 +1417,169 @@ do k = 1, size(abs_coeff,3)
   abs_coeff(:,:,k) = abs_coeff(:,:,k) + (1.0 - ssa_cld) * ext_add
 enddo
 end subroutine add_test_cloud
+
+! ==================================================================================
+
+subroutine add_cloud_optics(p_h, dtau_cld, ssa_cld, g_cld, abs_coeff, sca_coeff, gsca)
+! v1.8: add a cloud given as a per-layer extinction optical depth dtau_cld(:,:,k)
+! to the per-mass coefficients (m^2/kg): ext = dtau g / dP, split into scattering
+! ssa_cld*ext and absorption (1 - ssa_cld)*ext. gsca accumulates g_i * sca_i, so the
+! layer asymmetry factor is gsca / sca_coeff (layer_g).
+real, intent(in),    dimension(:,:,:) :: p_h, dtau_cld
+real, intent(in)                      :: ssa_cld, g_cld
+real, intent(inout), dimension(:,:,:) :: abs_coeff, sca_coeff, gsca
+real, dimension(size(abs_coeff,1),size(abs_coeff,2)) :: ext_add
+integer :: k
+do k = 1, size(abs_coeff,3)
+  ext_add = dtau_cld(:,:,k) * grav / (p_h(:,:,k+1) - p_h(:,:,k))
+  sca_coeff(:,:,k) = sca_coeff(:,:,k) + ssa_cld * ext_add
+  abs_coeff(:,:,k) = abs_coeff(:,:,k) + (1.0 - ssa_cld) * ext_add
+  gsca(:,:,k)      = gsca(:,:,k)      + g_cld * ssa_cld * ext_add
+enddo
+end subroutine add_cloud_optics
+
+! ==================================================================================
+
+subroutine layer_g(gsca_col, sca_col, g_out)
+! v1.8: scattering-weighted asymmetry factor per layer, g = gsca / sca; g_asym where
+! nothing scatters (g is then irrelevant). In layers without cloud scattering this is
+! g_asym only to round-off (g_asym*sca/sca), so it is called only when the band has
+! cloud opacity: clear-sky and test-cloud runs keep g_col = g_asym bit for bit.
+real, intent(in),  dimension(:) :: gsca_col, sca_col
+real, intent(out), dimension(:) :: g_out
+where (sca_col > 0.0)
+  g_out = gsca_col / sca_col
+elsewhere
+  g_out = g_asym
+endwhere
+end subroutine layer_g
+
+! ==================================================================================
+
+subroutine cld_condensation(p_half, t, Time_diag)
+! v1.8 (port of two_stream_gray_rad): condensation temperature and cloud flags.
+! 1) Tcond = cld_B / (cld_A - cld_p_coeff*log10(P_bar) - cld_mh_coeff*log10(cld_mh)),
+!    cld_cond_flag = 1 where T < Tcond. P is the mean of the bounding half levels
+!    (as in the grey module, so both give the same flags for the same state).
+! 2) Vertical extent -> cld_flag. Cloud base = deepest level with T < Tcond
+!    (k = 1 is the model top). Cells with full-level pressure below p_lim are cleared:
+!      'none' : p_lim = 0;  'thick': p_lim = cld_thick_ptop;
+!      'thin' : p_lim = p_base * exp(-cld_thin_nscale)
+!    Cells between the base and p_lim are cloudy only where T < Tcond.
+real, intent(in), dimension(:,:,:) :: p_half, t
+type(time_type), intent(in)        :: Time_diag
+
+integer :: i, j, k, n, kbase, ktop
+real    :: log_mh, p_lim
+real, dimension(size(t,1), size(t,2))            :: p_bar, denom
+real, dimension(size(t,1), size(t,2), size(t,3)) :: p_mid
+logical :: used
+
+n      = size(t,3)
+log_mh = log10(cld_mh)
+
+! ---- 1) raw condensation flag ----
+do k = 1, n
+  p_mid(:,:,k) = 0.5 * (p_half(:,:,k) + p_half(:,:,k+1))
+  p_bar = p_mid(:,:,k) / pa_per_bar
+  denom = cld_A - cld_p_coeff*log10(p_bar) - cld_mh_coeff*log_mh
+  if (any(denom <= 0.0)) then
+    call error_mesg('two_stream_scatter_rad', &
+         trim(cld_species)//' condensation: pressure and metallicity give non-positive Tcond denominator.', FATAL)
+  endif
+  tcond_cld(:,:,k) = cld_B / denom
+  where (t(:,:,k) < tcond_cld(:,:,k))
+    cld_cond_flag(:,:,k) = 1.0
+  elsewhere
+    cld_cond_flag(:,:,k) = 0.0
+  endwhere
+end do
+
+! ---- 2) vertical extent ----
+cld_flag    = cld_cond_flag
+p_cbase_cld = 0.0
+p_ctop_cld  = 0.0
+
+do j = 1, size(t,2)
+  do i = 1, size(t,1)
+    kbase = 0
+    do k = n, 1, -1
+      if (cld_cond_flag(i,j,k) > 0.5) then
+        kbase = k
+        exit
+      endif
+    end do
+    if (kbase == 0) cycle   ! no condensation in this column
+
+    select case (cld_ext)
+    case (CLD_EXT_THICK)
+      p_lim = cld_thick_ptop
+    case (CLD_EXT_THIN)
+      p_lim = p_mid(i,j,kbase) * exp(-cld_thin_nscale)
+    case default
+      p_lim = 0.0
+    end select
+    where (p_mid(i,j,:) < p_lim) cld_flag(i,j,:) = 0.0
+
+    ktop = 0
+    do k = 1, kbase
+      if (cld_flag(i,j,k) > 0.5) then
+        ktop = k
+        exit
+      endif
+    end do
+    if (ktop == 0) cycle   ! e.g. 'thick' with the base already above cld_thick_ptop
+
+    p_cbase_cld(i,j) = p_mid(i,j,kbase)
+    p_ctop_cld(i,j)  = p_mid(i,j,ktop)
+  end do
+end do
+
+if (id_tcond_cld     > 0) used = send_data(id_tcond_cld,     tcond_cld,     Time_diag)
+if (id_cld_cond_flag > 0) used = send_data(id_cld_cond_flag, cld_cond_flag, Time_diag)
+if (id_cld_flag      > 0) used = send_data(id_cld_flag,      cld_flag,      Time_diag)
+if (id_p_cbase_cld   > 0) used = send_data(id_p_cbase_cld,   p_cbase_cld,   Time_diag)
+if (id_p_ctop_cld    > 0) used = send_data(id_p_ctop_cld,    p_ctop_cld,    Time_diag)
+
+end subroutine cld_condensation
+
+! ==================================================================================
+
+subroutine cld_opacity(p_half, Time_diag)
+! v1.8 (port of two_stream_gray_rad): per-layer cloud extinction optical depth in
+! cloudy cells (cld_flag), Roman & Rauscher (2019) Eqs. 1-2:
+!   m_g = (dP/g) x_gas (mu_gas/mu_atm),   tau = 3 m_g Q f_cond / (4 r rho)
+! with Q = cld_Q_lw_eff (tau_lw_cld) or cld_Q_sw_eff (tau_sw_cld); mu_atm = R*/rdgas.
+! A band whose opacity flag is off keeps tau = 0.
+real, intent(in), dimension(:,:,:) :: p_half
+type(time_type), intent(in)        :: Time_diag
+
+integer :: k, n
+real    :: mu_atm, geom_fac
+real, dimension(size(p_half,1), size(p_half,2)) :: delta_p
+logical :: used
+
+n        = size(p_half,3) - 1
+mu_atm   = universal_gas_const / rdgas
+geom_fac = 3.0 * cld_f_cond / (4.0 * cld_r_part * cld_rho_part)   ! m^2/kg per unit Q
+
+do k = 1, n
+  delta_p = p_half(:,:,k+1) - p_half(:,:,k)
+  where (cld_flag(:,:,k) > 0.5)
+    mgas_cld(:,:,k) = (delta_p/grav) * cld_x_gas * (cld_mu_gas/mu_atm)
+  elsewhere
+    mgas_cld(:,:,k) = 0.0
+  endwhere
+end do
+
+if (do_cld_lw_opacity) tau_lw_cld = cld_Q_lw_eff * geom_fac * mgas_cld
+if (do_cld_sw_opacity) tau_sw_cld = cld_Q_sw_eff * geom_fac * mgas_cld
+
+if (id_mgas_cld > 0) used = send_data(id_mgas_cld, mgas_cld, Time_diag)
+if (do_cld_lw_opacity .and. id_tau_lw_cld > 0) used = send_data(id_tau_lw_cld, tau_lw_cld, Time_diag)
+if (do_cld_sw_opacity .and. id_tau_sw_cld > 0) used = send_data(id_tau_sw_cld, tau_sw_cld, Time_diag)
+
+end subroutine cld_opacity
 
 ! ==================================================================================
 

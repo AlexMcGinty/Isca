@@ -65,7 +65,8 @@ end module
 module constants_mod
 implicit none
 real, parameter :: stefan = 5.670374419e-8, cp_air = 1004.64, grav = 9.80, pstd_mks = 1.0e5, &
-                   pstd_mks_earth = 1.0e5, seconds_per_sol = 86400., orbital_period = 86400., radius = 6.371e6
+                   pstd_mks_earth = 1.0e5, seconds_per_sol = 86400., orbital_period = 86400., radius = 6.371e6, &
+                   rdgas = 287.04
 end module
 
 module time_manager_mod
