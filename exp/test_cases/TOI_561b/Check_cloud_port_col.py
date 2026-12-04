@@ -1,0 +1,256 @@
+"""
+Checks for Scatter_cloud_port_col.py (two_stream_scatter_rad v1.8 condensate clouds).
+
+A. Exact / near-exact tests
+  A1  cld_tcond = cld_B / (cld_A - log10(P_bar) - log10(cld_mh)) at the half-level-mean P
+  A2  cld_cond_flag = (T < Tcond), except where |T - Tcond| is within the step-to-step
+      T change (radiation diagnostics are stamped at the start of the step, temp at the end)
+  A3  cld_flag = cld_cond_flag with the cld_extent rule applied ('thick': P >= cld_thick_ptop;
+      'thin': P >= P_base exp(-cld_thin_nscale); 'none': unchanged)
+  A4  cld_p_cbase / cld_p_ctop = deepest / highest cloudy full-level P
+  A5  cld_tau_lw/sw = Q 3 f_cond / (4 r rho) (dP/g) x_gas mu_gas/mu_atm in cloudy layers
+  A6  flagonly_AD identical to clear_AD (cloud flags diagnosed only, radiation untouched)
+  A7  scat_gsame_AD vs scat_AD (gas g irrelevant, per-layer g path): equal to round-off on
+      day 1; the final state is reported (a flag flipping on a round-off difference can
+      move the cloud edge one layer, so it is not a pass/fail test)
+  A8  scat_C_fatal stopped with FATAL; every other run finished
+A1-A5 use the instantaneous file (atmos_inst), every record of every segment.
+
+B. Energy closure at the last daily mean: (swdn_toa - swup_toa - olr) / swdn_toa, and heat
+   storage cp (dP/g) dT/dt summed over the column / swdn_toa over the last 5 days.
+   Pass at 1e-3. Cloud feedback (cloud edge moving between layers) can keep a run from
+   settling; that shows up here and as cloud edge changes in C.
+
+C. Summary per run: cloud base/top, column cloud tau, TOA albedo, OLR, T at top/bottom,
+   and whether the cloud base/top layer changed over the last 10 days.
+
+Usage
+  python Check_cloud_port_col.py                # all levels found
+  python Check_cloud_port_col.py --levels 40
+"""
+
+import argparse
+import glob
+import json
+import os
+import numpy as np
+import xarray as xr
+
+import Scatter_cloud_port_col as E
+
+DATA = os.environ.get('GFDL_DATA', '.')
+TOL_REL = 2e-5          # float32 output
+results = []
+
+
+def report(test, name, ok, msg):
+    if ok is not None:
+        ok = bool(ok)               # numpy bools from comparisons
+    tag = 'PASS' if ok is True else ('FAIL' if ok is False else 'INFO')
+    results.append((test, name, tag))
+    print(f'  [{tag}] {test} {name}: {msg}')
+
+
+def seg_files(name, kind):
+    return sorted(glob.glob(os.path.join(DATA, name, 'run*', f'{kind}.nc')))
+
+
+def load(name, kind):
+    files = seg_files(name, kind)
+    if not files:
+        return None
+    # concatenate only time-dependent variables (bk, pk etc. are taken from the first file)
+    ds = xr.open_mfdataset(files, combine='by_coords', decode_times=False,
+                           data_vars='minimal', coords='minimal', compat='override')
+    return ds.squeeze(drop=True).load()
+
+
+def half_levels(ds, L):
+    """P at half levels (Pa) for every record: ps * bk (bk from the file if written)."""
+    if 'bk' in ds:
+        bk = ds['bk'].values
+    else:
+        bk = E.p_half(L) / E.PS_PA
+    ps = ds['ps'].values
+    ps = np.atleast_1d(ps)
+    return ps[:, None] * bk[None, :]
+
+
+def check_cloud_fields(name, run, L):
+    ds = load(name, 'atmos_inst')
+    if ds is None or 'cld_tcond' not in ds:
+        report('A1-5', name, False, 'no atmos_inst cloud output')
+        return
+    nml = E.cloud_nml(run)
+    ph = half_levels(ds, L)
+    pm = 0.5 * (ph[:, 1:] + ph[:, :-1])
+    T = np.atleast_2d(ds['temp'].values)
+    tc = np.atleast_2d(ds['cld_tcond'].values)
+    cond = np.atleast_2d(ds['cld_cond_flag'].values)
+    flag = np.atleast_2d(ds['cld_flag'].values)
+    pb = np.atleast_1d(ds['cld_p_cbase'].values)
+    pt = np.atleast_1d(ds['cld_p_ctop'].values)
+    nt = T.shape[0]
+
+    # A1
+    tc_ref = E.tcond(pm, nml)
+    err = np.max(np.abs(tc / tc_ref - 1))
+    report('A1', name, err < TOL_REL, f'max rel error Tcond {err:.1e} over {nt} records')
+
+    # A2
+    dTstep = 2 * E.DT * np.abs(np.atleast_2d(ds['tdt_rad'].values)) + 0.01
+    sure = np.abs(T - tc) > dTstep
+    bad = sure & ((T < tc) != (cond > 0.5))
+    report('A2', name, not bad.any(),
+           f'{int(bad.sum())} mismatches of {int(sure.sum())} decidable cells '
+           f'({int((~sure).sum())} within one step of Tcond)')
+
+    # A3 / A4
+    nbad3 = nbad4 = 0
+    for it in range(nt):
+        f_ref, pb_ref, pt_ref = E.cloud_flags(pm[it], cond[it] > 0.5, nml['cld_extent'], nml)
+        nbad3 += int(np.sum((f_ref > 0.5) != (flag[it] > 0.5)))
+        if not (np.isclose(pb[it], pb_ref, rtol=TOL_REL, atol=1e-6) and
+                np.isclose(pt[it], pt_ref, rtol=TOL_REL, atol=1e-6)):
+            nbad4 += 1
+    report('A3', name, nbad3 == 0, f'{nbad3} cld_flag cells differ from the {nml["cld_extent"]} rule')
+    report('A4', name, nbad4 == 0, f'{nbad4} of {nt} records with wrong cloud base/top P')
+
+    # A5
+    for band, q, on in [('lw', nml['cld_Q_lw_eff'], nml.get('do_cld_lw_opacity')),
+                        ('sw', nml['cld_Q_sw_eff'], nml.get('do_cld_sw_opacity'))]:
+        if not on:
+            continue
+        key = f'cld_tau_{band}'
+        tau = np.atleast_2d(ds[key].values)
+        ref = np.array([E.cloud_tau(ph[it], flag[it], q, nml) for it in range(nt)])
+        scale = max(ref.max(), 1e-30)
+        err = np.max(np.abs(tau - ref)) / scale
+        report('A5', f'{name} {band}', err < TOL_REL,
+               f'max |tau - formula| / max tau = {err:.1e}; column tau (last) = {tau[-1].sum():.4g}')
+
+
+def compare(a, b, test, fields, strict, tol=0.0, which=slice(None)):
+    da, db = load(a, 'atmos_daily'), load(b, 'atmos_daily')
+    if da is None or db is None:
+        report(test, f'{a} vs {b}', False, 'missing output')
+        return
+    worst = {}
+    for f in fields:
+        if f in da and f in db:
+            x = np.atleast_1d(da[f].values)[which]
+            y = np.atleast_1d(db[f].values)[which]
+            worst[f] = float(np.max(np.abs(x - y)))
+    m = max(worst.values())
+    top = ', '.join(f'{k} {v:.2e}' for k, v in sorted(worst.items(), key=lambda kv: -kv[1])[:3])
+    ok = (m <= tol) if strict else None
+    report(test, f'{a} vs {b}', ok, f'max |diff| {m:.2e} ({top})')
+
+
+def energy(name, L):
+    d = load(name, 'atmos_daily')
+    if d is None:
+        return None
+    sw_in = float(np.atleast_1d(d['swdn_toa'].values)[-1])
+    res = (sw_in - float(np.atleast_1d(d['swup_toa'].values)[-1])
+           - float(np.atleast_1d(d['olr'].values)[-1])) / sw_in
+    T = np.atleast_2d(d['temp'].values)
+    dp = np.diff(half_levels(d, L)[-1])
+    n = min(5, T.shape[0] - 1)
+    store = E.CP_AIR * np.sum(dp / E.GRAV * (T[-1] - T[-1 - n]) / (n * 86400.)) / sw_in if n > 0 else np.nan
+    ok = abs(res) < 1e-3 and abs(store) < 1e-3
+    report('B', name, ok, f'TOA residual {res:+.2e}, heat storage {store:+.2e} of insolation')
+    return d
+
+
+def summary(names):
+    print('\nC. Summary (last daily mean; cloud from the last instantaneous record)')
+    print(f"{'run':38s} {'p_base':>8s} {'p_top':>8s} {'tau_lw':>7s} {'tau_sw':>8s} {'albedo':>6s} "
+          f"{'OLR/F':>6s} {'T_top':>6s} {'T_bot':>6s}  edge moved (10 d)")
+    for name in names:
+        d = load(name, 'atmos_daily')
+        if d is None:
+            print(f'{name:38s}  (no output)')
+            continue
+        F = float(np.atleast_1d(d['swdn_toa'].values)[-1])
+        alb = float(np.atleast_1d(d['swup_toa'].values)[-1]) / F
+        olr = float(np.atleast_1d(d['olr'].values)[-1]) / F
+        T = np.atleast_2d(d['temp'].values)[-1]
+        i = load(name, 'atmos_inst')
+        pb = pt = tlw = tsw = np.nan
+        moved = ''
+        if i is not None and 'cld_p_cbase' in i:
+            pbs = np.atleast_1d(i['cld_p_cbase'].values)
+            pts = np.atleast_1d(i['cld_p_ctop'].values)
+            pb, pt = pbs[-1], pts[-1]
+            if 'cld_tau_lw' in i:
+                tlw = float(np.atleast_2d(i['cld_tau_lw'].values)[-1].sum())
+            if 'cld_tau_sw' in i:
+                tsw = float(np.atleast_2d(i['cld_tau_sw'].values)[-1].sum())
+            k = min(10, pbs.size)
+            moved = 'yes' if (np.unique(pbs[-k:]).size > 1 or np.unique(pts[-k:]).size > 1) else 'no'
+        print(f'{name:38s} {pb:8.3g} {pt:8.3g} {tlw:7.3g} {tsw:8.3g} {alb:6.3f} {olr:6.3f} '
+              f'{T[0]:6.0f} {T[-1]:6.0f}  {moved}')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--levels', type=int, nargs='+', default=None)
+    a = ap.parse_args()
+
+    status = {}
+    if os.path.exists(E.STATUS):
+        with open(E.STATUS) as f:
+            status = json.load(f)
+    levels = a.levels or sorted({int(n.rsplit('_L', 1)[1]) for n in status} or set(E.LEVELS))
+    daily_fields = ['temp', 'olr', 'swup_toa', 'swdn_sfc', 'lwdn_sfc', 'flux_lw', 'flux_sw',
+                    'tdt_rad', 'tdt_solar']
+
+    for L in levels:
+        print(f'\n===== L{L} =====')
+        n = {run: E.exp_name(run, L) for run in E.RUNS}
+
+        print('A8. run status')
+        for run, name in n.items():
+            st = status.get(name, 'not run')
+            expect_fail = E.RUNS[run][4]
+            if expect_fail:
+                ok = st.startswith('failed') and not seg_files(name, 'atmos_daily')
+                report('A8', name, ok, f'status "{st[:60]}" (expected FATAL at init)')
+            else:
+                report('A8', name, st == 'ok', f'status "{st[:60]}"')
+
+        print('A1-A5. cloud fields vs the formulas')
+        for run, name in n.items():
+            if E.RUNS[run][3] is not None and not E.RUNS[run][4] and status.get(name) == 'ok':
+                check_cloud_fields(name, run, L)
+
+        print('A6. flag-only = clear (bit for bit)')
+        compare(n['flagonly_AD'], n['clear_AD'], 'A6', daily_fields, strict=True, tol=0.0)
+
+        print('A7. per-layer g: g_asym irrelevant where only the cloud scatters')
+        compare(n['scat_gsame_AD'], n['scat_AD'], 'A7 day1', daily_fields, strict=True,
+                tol=1e-3, which=slice(0, 1))
+        compare(n['scat_gsame_AD'], n['scat_AD'], 'A7 final', daily_fields, strict=False,
+                which=slice(-1, None))
+
+        print('B. energy closure')
+        for run, name in n.items():
+            if not E.RUNS[run][4] and status.get(name) == 'ok':
+                energy(name, L)
+
+        print('Solver comparisons (report only)')
+        compare(n['abs_C'], n['abs_AD'], 'S1', ['temp', 'olr'], strict=False, which=slice(-1, None))
+        compare(n['scat_AT'], n['scat_AD'], 'S2', ['temp', 'olr', 'swup_toa'], strict=False,
+                which=slice(-1, None))
+        compare(n['scat_C_gsame'], n['scat_gsame_AD'], 'S3', ['temp', 'olr', 'swup_toa'],
+                strict=False, which=slice(-1, None))
+
+        summary([n[r] for r in E.RUNS if not E.RUNS[r][4]])
+
+    nfail = sum(1 for r in results if r[2] == 'FAIL')
+    npass = sum(1 for r in results if r[2] == 'PASS')
+    print(f'\n{npass} pass, {nfail} fail')
+    for t, name, tag in results:
+        if tag == 'FAIL':
+            print(f'  FAIL {t} {name}')
