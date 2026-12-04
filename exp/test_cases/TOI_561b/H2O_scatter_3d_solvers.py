@@ -41,8 +41,14 @@ Usage
   python H2O_scatter_3d_solvers.py --jobs 2                  # 2 runs at once (NCORES each)
   python H2O_scatter_3d_solvers.py --snap h2o_10bar_AD ...   # instantaneous snapshots after
                                                              # the run (for exact group A)
-Only one batch on the grey codebase at a time: runs share the build directory, and a second
-compile replaces the executable under the first (a lock file in $GFDL_DATA enforces this).
+  python H2O_scatter_3d_solvers.py h2o_10bar_scatter         # also accepts the centred
+                                                             # references, to extend them to
+                                                             # N_RUNS segments with the same
+                                                             # settings (H2O_scatter_3d.build)
+Several of these can run at once (e.g. a SLURM array, one run per task): only the compile is
+serialised, by a lock file in $GFDL_DATA that later tasks wait for. Do not change or pull the
+code while runs are going: each segment copies the executable, so a recompile with changed
+code would switch the remaining segments to the new build.
 """
 
 import copy
@@ -50,6 +56,7 @@ import multiprocessing as mp
 import os
 import socket
 import sys
+import time
 
 import H2O_scatter_3d as R
 
@@ -81,7 +88,13 @@ REFERENCE = {
 KAPPA_TH_EDD = None               # lw_abs_a [m2/kg]
 KAPPA_V_EDD = None                # sw_abs_a [m2/kg]
 
-LOCK = os.path.join(os.environ.get('GFDL_DATA', '.'), 'grey_codebase.lock')
+# Centred references that can also be (re)run through this script, with H2O_scatter_3d settings
+REFERENCE_RUNS = {'h2o_1bar_scatter': (1, 40, 'scatter'), 'h2o_10bar_scatter': (10, 40, 'scatter'),
+                  'h2o_10bar_scatter_L60': (10, 60, 'scatter')}
+
+LOCK = os.path.join(os.environ.get('GFDL_DATA', '.'), 'grey_codebase_compile.lock')
+LOCK_WAIT = 3600                  # s to wait for another task's compile
+LOCK_STALE = 1800                 # s after which a lock is taken to be left by a dead task
 
 
 # ----------------------------------------------------------------------------
@@ -98,7 +111,12 @@ def opacities(name):
 
 
 def build(name):
-    """Namelist: H2O_scatter_3d's scatter run at this Ps / levels, with the v1.7 solvers."""
+    """Namelist: H2O_scatter_3d's scatter run at this Ps / levels, with the v1.7 solvers.
+    Centred references are built exactly as in H2O_scatter_3d.py."""
+    if name in REFERENCE_RUNS:
+        R.RUNS.setdefault(name, REFERENCE_RUNS[name])
+        kth, kv, _ = R.get_opacities()
+        return R.build(name, kth, kv)
     ps_bar, nlev, sw_solver, lw_solver, _ = RUNS[name]
     kth, kv, _ = opacities(name)
     rad_mod, flag, rad = R.rad_namelist('scatter', ps_bar, kth, kv)
@@ -112,6 +130,9 @@ def build(name):
 
 def preflight(name):
     """Thickest layers: tau per layer and the centred x = kappa_th dp / g ('hemi'), for context."""
+    if name in REFERENCE_RUNS:
+        ps_bar, nlev, _ = REFERENCE_RUNS[name]
+        return f'  {name:20s} {ps_bar:>3} bar L{nlev}  centred (reference, H2O_scatter_3d settings)'
     ps_bar, nlev, sw, lw, kset = RUNS[name]
     kth, kv, _ = opacities(name)
     ps = ps_bar * 1e5
@@ -127,25 +148,40 @@ def exp_name(name):
 
 
 # ----------------------------------------------------------------------------
-def take_lock(force):
+def compile_locked(cb, force=False):
+    """Compile with a lock file, waiting for any other task's compile (plain O_EXCL file, so it
+    works on any shared filesystem). A lock older than LOCK_STALE is taken as stale."""
     if force and os.path.exists(LOCK):
         os.remove(LOCK)
+    t0 = time.time()
+    while True:
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - os.path.getmtime(LOCK)
+            except FileNotFoundError:
+                continue
+            if age > LOCK_STALE:
+                print(f'removing stale compile lock {LOCK} ({age:.0f} s old)', flush=True)
+                try:
+                    os.remove(LOCK)
+                except FileNotFoundError:
+                    pass
+                continue
+            if time.time() - t0 > LOCK_WAIT:
+                sys.exit(f'waited {LOCK_WAIT} s for the compile lock {LOCK}; giving up')
+            time.sleep(10)
     try:
-        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        with open(LOCK) as f:
-            owner = f.read().strip()
-        sys.exit(f'Another grey-codebase batch holds {LOCK} ({owner}). Stop it first, or use '
-                 f'--force if it is dead.')
-    os.write(fd, f'host {socket.gethostname()} pid {os.getpid()} {sys.argv[0]}\n'.encode())
-    os.close(fd)
-
-
-def release_lock():
-    try:
-        os.remove(LOCK)
-    except FileNotFoundError:
-        pass
+        os.write(fd, f'host {socket.gethostname()} pid {os.getpid()} {sys.argv[0]}\n'.encode())
+        os.close(fd)
+        cb.compile()
+    finally:
+        try:
+            os.remove(LOCK)
+        except FileNotFoundError:
+            pass
 
 
 def run_one(name):
@@ -195,8 +231,8 @@ if __name__ == '__main__':
         args = [a for a in args if a != str(jobs)]
     names = args or DEFAULT_RUNS
     for n in names:
-        if n not in RUNS:
-            sys.exit(f'unknown run {n}; choose from {list(RUNS)}')
+        if n not in RUNS and n not in REFERENCE_RUNS:
+            sys.exit(f'unknown run {n}; choose from {list(RUNS) + list(REFERENCE_RUNS)}')
     assert (R.MINUTES_PER_RUN * 60) % R.DT_ATMOS == 0
 
     _, _, msg = R.get_opacities()
@@ -216,17 +252,16 @@ if __name__ == '__main__':
         sys.exit(0)
 
     from isca import GreyCodeBase, GFDL_BASE
-    take_lock(force)
-    try:
-        CB = GreyCodeBase.from_directory(GFDL_BASE)
-        CB.compile()
-        work = snap_one if snap else run_one
-        if jobs > 1:
-            with mp.Pool(jobs) as pool:
-                for out in pool.imap_unordered(work, names):
-                    print(out, flush=True)
-        else:
-            for n in names:
-                print(work(n), flush=True)
-    finally:
-        release_lock()
+    CB = GreyCodeBase.from_directory(GFDL_BASE)
+    compile_locked(CB, force)
+    work = snap_one if snap else run_one
+    if jobs > 1:
+        with mp.Pool(jobs) as pool:
+            for out in pool.imap_unordered(work, names):
+                print(out, flush=True)
+    else:
+        for n in names:
+            out = work(n)
+            print(out, flush=True)
+            if 'FAILED' in out and len(names) == 1:
+                sys.exit(1)
