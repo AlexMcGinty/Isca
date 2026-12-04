@@ -9,10 +9,16 @@ Tables
      fraction of insolation; want < 1e-4; the daily output resolves ~1e-8).
   1. Self-convergence: every run against the same config at the reference resolution.
        dOLR, dSWup   TOA flux error, % of insolation (the clean solver-error measure)
-       dSWcld        error in the SW absorbed in the cloud slab, % of insolation:
-                     flux_sw(p_bot) - flux_sw(p_top), net upward SW (direct included)
-                     interpolated in ln p to the slab edges. (In radiative equilibrium
-                     the NET flux convergence is zero everywhere, so SW is used; the LW
+       dSWcld        error in the SW absorbed by the cloud, % of insolation: net upward
+                     SW (flux_sw, direct included) at the first half level at or below
+                     the slab base minus at the last half level at or above the slab top,
+                     i.e. absorption in every layer that holds cloud. Exact half-level
+                     fluxes: interpolating to the slab edges inside a partly cloudy layer
+                     misplaces the absorption (with tau_sw = 200 nearly all the SW goes
+                     into the cloudy part of the top edge layer). The bracket also holds
+                     up to one layer of clear gas at each edge (gas SW absorption there
+                     <~0.5% of insolation at 40 levels). (In radiative equilibrium the
+                     NET flux convergence is zero everywhere, so SW is used; the LW
                      cooling balances it.)
        |dT|in        max |T - T_ref| in layers lying wholly inside the slab (K)
        |dT|out       max |T - T_ref| outside the slab (K)
@@ -93,8 +99,13 @@ def flux_at(r, f, p):
 
 
 def cloud_sw_abs(r):
-    """SW absorbed in the slab (W/m2): net upward SW at the base minus at the top."""
-    return flux_at(r, r['fsw'], M.CLD_P_BOT) - flux_at(r, r['fsw'], M.CLD_P_TOP)
+    """SW absorbed in the layers holding cloud (W/m2): net upward SW at the first half
+    level at or below the slab base minus at the last half level at or above the top."""
+    ph = r['ph']
+    kt = int(np.searchsorted(ph, M.CLD_P_TOP, side='right')) - 1   # ph[kt] <= p_top
+    kb = int(np.searchsorted(ph, M.CLD_P_BOT, side='left'))        # ph[kb] >= p_bot
+    kb = min(kb, ph.size - 1)
+    return float(r['fsw'][kb] - r['fsw'][max(kt, 0)])
 
 
 def masks(r):
