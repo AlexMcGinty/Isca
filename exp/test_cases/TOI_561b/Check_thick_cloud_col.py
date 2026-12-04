@@ -34,8 +34,8 @@ Tables
      differences from C, and cloud radiative effect (cloud - clear) per config.
 
 Plots (default; --no-plots to skip), written to --outdir:
-  thick_cloud_<case>.png    rows: T(p), SW heating tdt_solar (K/day; balanced by LW
-                            cooling in RE), T - T_ref; one column per config; lines per
+  thick_cloud_<case>.png    rows: T(p), SW heating tdt_solar (K/day, symmetric log axis;
+                            balanced by LW cooling in RE; negative = solver failure), T - T_ref; one column per config; lines per
                             resolution; slab shaded
   thick_cloud_convergence.png   |dSWup| and |dOLR| vs levels, per case and config
   thick_cloud_configs.png   T(p) of the configs at the reference resolution, per case
@@ -267,9 +267,13 @@ def make_plots(res, err, levels, Lref, outdir):
                 ax[k, j].set_yscale('log')
                 ax[k, j].grid(alpha=0.3, which='both', lw=0.4)
             ax[2, j].axvline(0, color='k', lw=0.6)
+            # SW heating spans ~0 to ~1e6 K/day (tau_sw = 200 absorbs in a few hPa) and the
+            # centred solver can go negative there: symmetric log axis shows both
+            ax[1, j].set_xscale('symlog', linthresh=10.0)
+            ax[1, j].axvline(0, color='k', lw=0.6)
             ax[0, j].set_title(f'{case}: {cfg} ({"/".join(M.CONFIGS[cfg])})')
             ax[0, j].set_xlabel('T (K)')
-            ax[1, j].set_xlabel('SW heating (K/day)')
+            ax[1, j].set_xlabel('SW heating (K/day, symlog)')
             ax[2, j].set_xlabel(f'T - T(L{Lref}) (K)')
         if not np.isfinite(pmin):
             plt.close(fig)
