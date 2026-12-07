@@ -355,7 +355,7 @@ flx_down = 0.0
 
 do m = 1, nmu_t89
   u = u_t89(m)
-  em2 = exp(-dtau/u)
+  em2 = exp(-min(dtau/u, e_max))
 
   rp = 1.0/(lam*u + 1.0)
   rm = 1.0/(lam*u - 1.0)
@@ -555,7 +555,7 @@ do m = 1, nmu_dda
   Y = matmul(amb, X)/kk(m)
   Gp(:,m) = 0.5*(X - Y)
   Gm(:,m) = 0.5*(X + Y)
-  ex(m) = exp(-kk(m)*dtau)
+  ex(m) = exp(-min(kk(m)*dtau, e_max))   ! clamp: avoids denormals in thick layers
 end do
 
 ! thermal particular solution, B(tau) = B_top + B1 tau: I+/- = B(tau) +/- d B1
