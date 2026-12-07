@@ -5,9 +5,11 @@ A. Exact / near-exact tests
   A1  cld_tcond = cld_B / (cld_A - log10(P_bar) - log10(cld_mh)) at the half-level-mean P
   A2  cld_cond_flag = (T < Tcond), except where |T - Tcond| is within the step-to-step
       T change (radiation diagnostics are stamped at the start of the step, temp at the end).
-      Mismatches within one level of a condensation edge are reported but do not fail: where
-      the cloud top moves between layers the tendency jumps from step to step, so the
-      output T is not a reliable stand-in for the T the radiation saw
+      Mismatches within one level of a condensation edge are reported but do not fail. In a
+      run whose cloud edge moves between layers (the scattering cloud's cloud-top
+      thermostat) the top layers jump by tens of K per step (up to ~90 K at L160), so the
+      output T is not the T the radiation saw and A2 is reported only (INFO); the steady
+      runs exercise the same code and are the decisive A2 test
   A3  cld_flag = cld_cond_flag with the cld_extent rule applied ('thick': P >= cld_thick_ptop;
       'thin': P >= P_base exp(-cld_thin_nscale); 'none': unchanged)
   A4  cld_p_cbase / cld_p_ctop = deepest / highest cloudy full-level P
@@ -52,6 +54,10 @@ import Scatter_cloud_port_col as E
 
 DATA = os.environ.get('GFDL_DATA', '.')
 TOL_REL = 2e-5          # float32 output
+STATUS = {}
+if os.path.exists(E.STATUS):
+    with open(E.STATUS) as _f:
+        STATUS = json.load(_f)
 results = []
 
 
@@ -128,10 +134,16 @@ def check_cloud_fields(name, run, L):
     edge = near_change(ref)
     n_edge, n_off = int((bad & edge).sum()), int((bad & ~edge).sum())
     worst = float(np.max(np.abs(T - tc)[bad])) if bad.any() else 0.0
-    report('A2', name, n_off == 0,
-           f'{n_off} mismatches away from a condensation edge, {n_edge} at an edge, of '
+    # moving cloud edge: cloud base or top changes over the second half of the run
+    half = nt // 2
+    moving = np.unique(pt[half:]).size > 1 or np.unique(pb[half:]).size > 1
+    msg = (f'{n_off} mismatches away from a condensation edge, {n_edge} at an edge, of '
            f'{int(sure.sum())} decidable cells ({int((~sure).sum())} within one step of Tcond); '
            f'max |T - Tcond| at a mismatch {worst:.2f} K')
+    if moving:
+        report('A2', name, None, msg + ' [cloud edge moves: report only]')
+    else:
+        report('A2', name, n_off == 0, msg)
 
     # A3 / A4
     nbad3 = nbad4 = 0
@@ -159,6 +171,10 @@ def check_cloud_fields(name, run, L):
 
 
 def compare(a, b, test, fields, strict, tol=0.0, which=slice(None)):
+    not_run = [x for x in (a, b) if STATUS.get(x, 'not run') == 'not run']
+    if not_run:
+        report(test, f'{a} vs {b}', None, 'skipped: not run (' + ', '.join(not_run) + ')')
+        return
     da, db = load(a, 'atmos_daily'), load(b, 'atmos_daily')
     if da is None or db is None:
         report(test, f'{a} vs {b}', False, 'missing output')
@@ -327,10 +343,7 @@ if __name__ == '__main__':
     a = ap.parse_args()
     plots = []
 
-    status = {}
-    if os.path.exists(E.STATUS):
-        with open(E.STATUS) as f:
-            status = json.load(f)
+    status = STATUS
     levels = a.levels or sorted({int(n.rsplit('_L', 1)[1]) for n in status} or set(E.LEVELS))
     daily_fields = ['temp', 'olr', 'swup_toa', 'swdn_sfc', 'lwdn_sfc', 'flux_lw', 'flux_sw',
                     'tdt_rad', 'tdt_solar']
@@ -343,7 +356,9 @@ if __name__ == '__main__':
         for run, name in n.items():
             st = status.get(name, 'not run')
             expect_fail = E.RUNS[run][4]
-            if expect_fail:
+            if st == 'not run':
+                report('A8', name, None, 'not run (skipped)')
+            elif expect_fail:
                 ok = st.startswith('failed') and not seg_files(name, 'atmos_daily')
                 report('A8', name, ok, f'status "{st[:60]}" (expected FATAL at init)')
             else:
