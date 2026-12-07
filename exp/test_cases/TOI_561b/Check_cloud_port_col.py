@@ -29,9 +29,16 @@ B. Atmospheric energy budget at the last daily mean. The surface is held at T_s
 C. Summary per run: cloud base/top, column cloud tau, TOA albedo, OLR, T at top/bottom,
    and whether the cloud base/top layer changed over the last 10 days.
 
+Plots (default; --no-plots to skip), written to --outdir (default: this directory):
+  cloud_port_TP_L<L>.png   T(p) at the last daily mean, four panels: absorbing LW cloud by
+                           cld_extent; scattering cloud by solver; absorbing vs scattering;
+                           T - T(clear) for every run. Dashed: MgSiO3 Tcond. Markers on the
+                           cloudy layers (daily-mean cld_flag): filled = cloudy all day, open =
+                           cloudy part of the day (cloud edge moving between layers).
+
 Usage
   python Check_cloud_port_col.py                # all levels found
-  python Check_cloud_port_col.py --levels 40
+  python Check_cloud_port_col.py --levels 40 --outdir plots
 """
 
 import argparse
@@ -191,6 +198,97 @@ def energy(name, L):
     return d
 
 
+PANELS = [
+    ('Absorbing LW cloud: cld_extent', ['clear_AD', 'abs_AD', 'abs_thin_AD', 'abs_none_AD']),
+    ('Scattering cloud: solver', ['clear_AD', 'scat_AD', 'scat_AT', 'scat_C_gsame']),
+    ('Absorbing vs scattering', ['clear_AD', 'abs_AD', 'abs_C', 'scat_AD']),
+]
+STYLE = {
+    'clear_AD':     dict(color='k', lw=1.6, label='clear (AD)'),
+    'abs_AD':       dict(color='tab:red', lw=1.4, label='absorbing, thick (AD)'),
+    'abs_C':        dict(color='tab:red', lw=1.2, ls=':', label='absorbing, thick (C)'),
+    'abs_thin_AD':  dict(color='tab:orange', lw=1.4, label='absorbing, thin (AD)'),
+    'abs_none_AD':  dict(color='tab:purple', lw=1.4, label='absorbing, none (AD)'),
+    'scat_AD':      dict(color='tab:blue', lw=1.4, label='scattering (AD)'),
+    'scat_AT':      dict(color='tab:cyan', lw=1.2, ls='--', label='scattering (AT)'),
+    'scat_C_gsame': dict(color='tab:green', lw=1.2, ls=':', label='scattering (C, g_asym = cld_g)'),
+}
+
+
+def profile(name, L):
+    """Last daily mean T(p) and the daily-mean cloud flag (None if no cloud scheme)."""
+    d = load(name, 'atmos_daily')
+    if d is None:
+        return None
+    ph = half_levels(d, L)[-1]
+    pm = 0.5 * (ph[1:] + ph[:-1])
+    T = np.atleast_2d(d['temp'].values)[-1]
+    flag = np.atleast_2d(d['cld_flag'].values)[-1] if 'cld_flag' in d else None
+    return pm, T, flag
+
+
+def plot_tp(L, outdir):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    prof = {run: profile(E.exp_name(run, L), L) for run in STYLE}
+    if prof['clear_AD'] is None:
+        print(f'  no clear_AD output at L{L}: no T(p) plot')
+        return None
+    pm_c, T_c, _ = prof['clear_AD']
+    pb_c = pm_c / 1e5
+    tc_curve = E.tcond(pm_c, E.CLD)
+
+    fig, ax = plt.subplots(1, 4, figsize=(18, 6.2), sharey=True)
+
+    def draw(a, run, dT=False):
+        x = prof.get(run)
+        if x is None:
+            return
+        pm, T, flag = x
+        pb = pm / 1e5
+        st = STYLE[run]
+        y = T - np.interp(np.log(pm), np.log(pm_c), T_c) if dT else T
+        a.plot(y, pb, color=st['color'], lw=st['lw'], ls=st.get('ls', '-'), label=st['label'])
+        if flag is not None:
+            full, part = flag > 0.999, (flag > 0.001) & (flag <= 0.999)
+            a.plot(y[full], pb[full], 'o', ms=3.5, color=st['color'])
+            a.plot(y[part], pb[part], 'o', ms=5, mfc='none', mec=st['color'], mew=1.0)
+
+    for j, (title, runs) in enumerate(PANELS):
+        ax[j].plot(tc_curve, pb_c, color='0.4', ls='--', lw=1.0, label=f'Tcond ({E.CLD["cld_species"]})')
+        for run in runs:
+            draw(ax[j], run)
+        ax[j].set_title(title)
+        ax[j].set_xlabel('T (K)')
+        ax[j].legend(fontsize=7.5, loc='lower left')
+    for run in STYLE:
+        if run != 'clear_AD':
+            draw(ax[3], run, dT=True)
+    ax[3].axvline(0, color='k', lw=0.6)
+    ax[3].set_title('Cloud effect: T - T(clear AD)')
+    ax[3].set_xlabel('dT (K)')
+    ax[3].legend(fontsize=7, loc='best')
+
+    for a in ax:
+        a.set_yscale('log')
+        a.grid(alpha=0.3, which='both', lw=0.4)
+        a.axhline(E.CLD['cld_thick_ptop'] / 1e5, color='0.6', lw=0.6, ls='-.')
+    ax[0].set_ylim(E.PS_PA / 1e5, pb_c[0])
+    ax[0].set_ylabel('p (bar)')
+    ax[0].text(0.98, E.CLD['cld_thick_ptop'] / 1e5, ' cld_thick_ptop', transform=ax[0].get_yaxis_transform(),
+               ha='right', va='bottom', fontsize=7, color='0.4')
+    fig.suptitle(f'TOI-561b cloud-port column, L{L}, last daily mean '
+                 f'({E.INSOL_FAC} x dayside insolation, T_s held at {E.TS:.0f} K). '
+                 f'Filled: cloudy all day; open: cloudy part of the day', fontsize=10)
+    fig.tight_layout()
+    os.makedirs(outdir, exist_ok=True)
+    f = os.path.join(outdir, f'cloud_port_TP_L{L}.png')
+    fig.savefig(f, dpi=130)
+    plt.close(fig)
+    return f
+
+
 def summary(names):
     print('\nC. Summary (last daily mean; cloud from the last instantaneous record)')
     print(f"{'run':38s} {'p_base':>8s} {'p_top':>8s} {'tau_lw':>7s} {'tau_sw':>8s} {'albedo':>6s} "
@@ -224,7 +322,10 @@ def summary(names):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--levels', type=int, nargs='+', default=None)
+    ap.add_argument('--outdir', default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument('--no-plots', action='store_true')
     a = ap.parse_args()
+    plots = []
 
     status = {}
     if os.path.exists(E.STATUS):
@@ -275,6 +376,10 @@ if __name__ == '__main__':
                 strict=False, which=slice(-1, None))
 
         summary([n[r] for r in E.RUNS if not E.RUNS[r][4]])
+        if not a.no_plots:
+            f = plot_tp(L, a.outdir)
+            if f:
+                plots.append(f)
 
     nfail = sum(1 for r in results if r[2] == 'FAIL')
     npass = sum(1 for r in results if r[2] == 'PASS')
@@ -282,3 +387,7 @@ if __name__ == '__main__':
     for t, name, tag in results:
         if tag == 'FAIL':
             print(f'  FAIL {t} {name}')
+    if plots:
+        print('\nplots:')
+        for f in plots:
+            print(f'   {f}')
