@@ -4,7 +4,10 @@ Checks for Scatter_cloud_port_col.py (two_stream_scatter_rad v1.8 condensate clo
 A. Exact / near-exact tests
   A1  cld_tcond = cld_B / (cld_A - log10(P_bar) - log10(cld_mh)) at the half-level-mean P
   A2  cld_cond_flag = (T < Tcond), except where |T - Tcond| is within the step-to-step
-      T change (radiation diagnostics are stamped at the start of the step, temp at the end)
+      T change (radiation diagnostics are stamped at the start of the step, temp at the end).
+      Mismatches within one level of a condensation edge are reported but do not fail: where
+      the cloud top moves between layers the tendency jumps from step to step, so the
+      output T is not a reliable stand-in for the T the radiation saw
   A3  cld_flag = cld_cond_flag with the cld_extent rule applied ('thick': P >= cld_thick_ptop;
       'thin': P >= P_base exp(-cld_thin_nscale); 'none': unchanged)
   A4  cld_p_cbase / cld_p_ctop = deepest / highest cloudy full-level P
@@ -16,10 +19,12 @@ A. Exact / near-exact tests
   A8  scat_C_fatal stopped with FATAL; every other run finished
 A1-A5 use the instantaneous file (atmos_inst), every record of every segment.
 
-B. Energy closure at the last daily mean: (swdn_toa - swup_toa - olr) / swdn_toa, and heat
-   storage cp (dP/g) dT/dt summed over the column / swdn_toa over the last 5 days.
-   Pass at 1e-3. Cloud feedback (cloud edge moving between layers) can keep a run from
-   settling; that shows up here and as cloud edge changes in C.
+B. Atmospheric energy budget at the last daily mean. The surface is held at T_s
+   (turb = False), so it supplies or absorbs whatever the column needs and the TOA balance
+   is not a test. Instead: net down at TOA (swdn_toa - swup_toa - olr) minus net down at the
+   surface (swdn_sfc, which is net SW, + lwdn_sfc - lwup_sfc) minus the column heat storage
+   cp (dP/g) dT/dt over the last 5 days, / swdn_toa. Pass at 1e-3. The surface flux
+   (net down at the surface / swdn_toa) is printed alongside.
 
 C. Summary per run: cloud base/top, column cloud tau, TOA albedo, OLR, T at top/bottom,
    and whether the cloud base/top layer changed over the last 10 days.
@@ -100,10 +105,26 @@ def check_cloud_fields(name, run, L):
     # A2
     dTstep = 2 * E.DT * np.abs(np.atleast_2d(ds['tdt_rad'].values)) + 0.01
     sure = np.abs(T - tc) > dTstep
-    bad = sure & ((T < tc) != (cond > 0.5))
-    report('A2', name, not bad.any(),
-           f'{int(bad.sum())} mismatches of {int(sure.sum())} decidable cells '
-           f'({int((~sure).sum())} within one step of Tcond)')
+    ref = T < tc
+    bad = sure & (ref != (cond > 0.5))
+    # cells within one level of a condensation edge of the output T (T - Tcond changes sign).
+    # Defined from T alone, so a wrong flag cannot create its own excuse.
+    def near_change(m):
+        ch = np.zeros_like(m, dtype=bool)
+        d = m[:, 1:] != m[:, :-1]
+        ch[:, 1:] |= d
+        ch[:, :-1] |= d
+        out = ch.copy()
+        out[:, 1:] |= ch[:, :-1]
+        out[:, :-1] |= ch[:, 1:]
+        return out
+    edge = near_change(ref)
+    n_edge, n_off = int((bad & edge).sum()), int((bad & ~edge).sum())
+    worst = float(np.max(np.abs(T - tc)[bad])) if bad.any() else 0.0
+    report('A2', name, n_off == 0,
+           f'{n_off} mismatches away from a condensation edge, {n_edge} at an edge, of '
+           f'{int(sure.sum())} decidable cells ({int((~sure).sum())} within one step of Tcond); '
+           f'max |T - Tcond| at a mismatch {worst:.2f} K')
 
     # A3 / A4
     nbad3 = nbad4 = 0
@@ -151,15 +172,22 @@ def energy(name, L):
     d = load(name, 'atmos_daily')
     if d is None:
         return None
-    sw_in = float(np.atleast_1d(d['swdn_toa'].values)[-1])
-    res = (sw_in - float(np.atleast_1d(d['swup_toa'].values)[-1])
-           - float(np.atleast_1d(d['olr'].values)[-1])) / sw_in
+    last = lambda f: float(np.atleast_1d(d[f].values)[-1])
+    sw_in = last('swdn_toa')
+    toa = sw_in - last('swup_toa') - last('olr')
     T = np.atleast_2d(d['temp'].values)
     dp = np.diff(half_levels(d, L)[-1])
     n = min(5, T.shape[0] - 1)
-    store = E.CP_AIR * np.sum(dp / E.GRAV * (T[-1] - T[-1 - n]) / (n * 86400.)) / sw_in if n > 0 else np.nan
-    ok = abs(res) < 1e-3 and abs(store) < 1e-3
-    report('B', name, ok, f'TOA residual {res:+.2e}, heat storage {store:+.2e} of insolation')
+    store = E.CP_AIR * np.sum(dp / E.GRAV * (T[-1] - T[-1 - n]) / (n * 86400.)) if n > 0 else np.nan
+    if not all(f in d for f in ('swdn_sfc', 'lwdn_sfc', 'lwup_sfc')):
+        report('B', name, None, f'no surface fluxes in the output; TOA net {toa / sw_in:+.2e}, '
+                                f'storage {store / sw_in:+.2e} of insolation')
+        return d
+    sfc = last('swdn_sfc') + last('lwdn_sfc') - last('lwup_sfc')
+    res = (toa - sfc - store) / sw_in
+    report('B', name, abs(res) < 1e-3,
+           f'atmosphere residual {res:+.2e} (TOA net {toa / sw_in:+.3f}, surface net {sfc / sw_in:+.3f}, '
+           f'storage {store / sw_in:+.1e} of insolation)')
     return d
 
 
