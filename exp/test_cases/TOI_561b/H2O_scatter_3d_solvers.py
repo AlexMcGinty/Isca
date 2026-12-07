@@ -41,6 +41,8 @@ Usage
   python H2O_scatter_3d_solvers.py --jobs 2                  # 2 runs at once (NCORES each)
   python H2O_scatter_3d_solvers.py --snap h2o_10bar_AD ...   # instantaneous snapshots after
                                                              # the run (for exact group A)
+  python H2O_scatter_3d_solvers.py --timing 30 h2o_10bar_AD  # 30 model-min fresh run in
+                                                             # <name>_timing, for the clock table
   python H2O_scatter_3d_solvers.py h2o_10bar_scatter         # also accepts the centred
                                                              # references, to extend them to
                                                              # N_RUNS segments with the same
@@ -52,6 +54,7 @@ code would switch the remaining segments to the new build.
 """
 
 import copy
+import functools
 import multiprocessing as mp
 import os
 import socket
@@ -218,6 +221,21 @@ def snap_one(name):
     return f'{name}: snapshots in run{last+1:04d}/atmos_inst.nc'
 
 
+def timing_one(name, minutes):
+    """Short fresh-start run (no data kept in the main run) to read the FMS clock table:
+    which part of the model the time goes into."""
+    from isca import Experiment, Namelist
+    rad_mod, nml = build(name)
+    nml['main_nml']['minutes'] = minutes
+    exp = Experiment(exp_name(name) + '_timing', codebase=CB)
+    exp.clear_rundir()
+    exp.diag_table = R.make_diag(rad_mod)
+    exp.namelist = Namelist(nml)
+    t0 = time.time()
+    exp.run(1, use_restart=False, num_cores=R.NCORES, overwrite_data=True)
+    return f'{name}: {minutes} model min ({minutes*60//R.DT_ATMOS} steps) in {time.time()-t0:.0f} s wall'
+
+
 CB = None
 
 if __name__ == '__main__':
@@ -226,6 +244,10 @@ if __name__ == '__main__':
     snap = '--snap' in sys.argv
     force = '--force' in sys.argv
     jobs = 1
+    tmin = None
+    if '--timing' in sys.argv:
+        tmin = int(sys.argv[sys.argv.index('--timing') + 1])
+        args = [a for a in args if a != str(tmin)]
     if '--jobs' in sys.argv:
         jobs = int(sys.argv[sys.argv.index('--jobs') + 1])
         args = [a for a in args if a != str(jobs)]
@@ -255,6 +277,8 @@ if __name__ == '__main__':
     CB = GreyCodeBase.from_directory(GFDL_BASE)
     compile_locked(CB, force)
     work = snap_one if snap else run_one
+    if tmin is not None:
+        work = functools.partial(timing_one, minutes=tmin)
     if jobs > 1:
         with mp.Pool(jobs) as pool:
             for out in pool.imap_unordered(work, names):
