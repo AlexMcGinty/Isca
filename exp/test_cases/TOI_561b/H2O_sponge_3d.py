@@ -86,6 +86,10 @@ def build(name):
     ps_bar = S.RUNS[BASE][0]
     dd = nml['damping_driver_nml']
     sd = nml['spectral_dynamics_nml']
+    # The top-level spikes exceed the +-1e4 m/s range registered for ucomp / vcomp, and
+    # diag_manager then warns at every step (~2400 log lines in the first minutes). The
+    # data are still written; the warnings only fill the SLURM output.
+    nml['diag_manager_nml']['issue_oor_warnings'] = False
     for k, v in RUNS[name].items():
         if k == 'sponge_pbottom_per_bar':
             dd['sponge_pbottom'] = v * ps_bar
