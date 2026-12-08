@@ -4,7 +4,7 @@
 ! Solves heating = 0 in every layer and the surface balance by Newton (finite-difference
 ! Jacobian), so the result is the exact discrete equilibrium of each solver / resolution.
 !
-!   ./re_column <lw_solver: centred|dda|toon89> <nlev> <ps_bar> <out file> [mu0]
+!   ./re_column <lw_solver: centred|dda|toon89> <nlev> <ps_bar> <out file> [mu0 [kappa_th kappa_v]]
 ! Writes: p_full [Pa], T [K]; header line: OLR, Ts, iterations, final residual.
 program re_column
 use two_stream_scatter_rad_mod
@@ -13,7 +13,7 @@ use constants_mod, only: stefan, cp_air, grav
 implicit none
 
 real, parameter :: GRAV_PL = 6.67e-11*2.24*5.972e24/(1.4195*6.371e6)**2
-real, parameter :: KTH = 1.2477e-3, KV = 5.1637e-4        ! H2O_scatter_3d.py (hemi fit)
+real :: KTH = 1.2477e-3, KV = 5.1637e-4                   ! H2O_scatter_3d.py (hemi fit); args 6, 7 override
 real, parameter :: S_STAR = 4715.0*1361.0
 character(len=16) :: lws, sws, arg
 character(len=256) :: fout
@@ -29,6 +29,10 @@ call get_command_argument(4, fout)
 mu0 = 0.5
 if (command_argument_count() >= 5) then
   call get_command_argument(5, arg); read(arg,*) mu0
+end if
+if (command_argument_count() >= 7) then
+  call get_command_argument(6, arg); read(arg,*) KTH
+  call get_command_argument(7, arg); read(arg,*) KV
 end if
 ps = ps*1.0e5
 sws = merge('centred ', 'adding  ', trim(lws) == 'centred')
