@@ -33,7 +33,8 @@ C. Summary per run: cloud base/top, column cloud tau, TOA albedo, OLR, T at top/
 
 Plots (default; --no-plots to skip), written to --outdir (default: this directory):
   cloud_port_TP_L<L>.png   T(p) at the last daily mean, four panels: absorbing LW cloud by
-                           cld_extent; scattering cloud by solver; absorbing vs scattering;
+                           cld_extent; scattering cloud by solver; absorbing vs placeholder
+                           scattering vs R&R 2019 MgSiO3 optics;
                            T - T(clear) for every run. Dashed: MgSiO3 Tcond. Markers on the
                            cloudy layers (daily-mean cld_flag): filled = cloudy all day, open =
                            cloudy part of the day (cloud edge moving between layers).
@@ -217,7 +218,7 @@ def energy(name, L):
 PANELS = [
     ('Absorbing LW cloud: cld_extent', ['clear_AD', 'abs_AD', 'abs_thin_AD', 'abs_none_AD']),
     ('Scattering cloud: solver', ['clear_AD', 'scat_AD', 'scat_AT', 'scat_C_gsame']),
-    ('Absorbing vs scattering', ['clear_AD', 'abs_AD', 'abs_C', 'scat_AD']),
+    ('Absorbing vs scattering vs R&R 2019', ['clear_AD', 'abs_AD', 'scat_AD', 'rr_AD', 'rr_AT']),
 ]
 STYLE = {
     'clear_AD':     dict(color='k', lw=1.6, label='clear (AD)'),
@@ -228,6 +229,8 @@ STYLE = {
     'scat_AD':      dict(color='tab:blue', lw=1.4, label='scattering (AD)'),
     'scat_AT':      dict(color='tab:cyan', lw=1.2, ls='--', label='scattering (AT)'),
     'scat_C_gsame': dict(color='tab:green', lw=1.2, ls=':', label='scattering (C, g_asym = cld_g)'),
+    'rr_AD':        dict(color='tab:brown', lw=1.6, label='R&R 2019 MgSiO3 (AD)'),
+    'rr_AT':        dict(color='tab:pink', lw=1.2, ls='--', label='R&R 2019 MgSiO3 (AT)'),
 }
 
 
@@ -389,6 +392,8 @@ if __name__ == '__main__':
                 which=slice(-1, None))
         compare(n['scat_C_gsame'], n['scat_gsame_AD'], 'S3', ['temp', 'olr', 'swup_toa'],
                 strict=False, which=slice(-1, None))
+        compare(n['rr_AT'], n['rr_AD'], 'S4', ['temp', 'olr', 'swup_toa'], strict=False,
+                which=slice(-1, None))
 
         summary([n[r] for r in E.RUNS if not E.RUNS[r][4]])
         if not a.no_plots:

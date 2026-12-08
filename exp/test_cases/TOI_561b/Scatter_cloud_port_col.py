@@ -36,6 +36,10 @@ Runs (all at each of --levels, default 40):
                   thick-layer error (column tau_sw ~ 10^3), report only
   scat_C_fatal    centred, scattering cloud with cld_g /= g_asym: must stop with FATAL
                   at init (expected failure)
+  rr_AD           MgSiO3 optical properties of Roman & Rauscher (2019, Table 2):
+                  ssa_sw/lw = 1.00/0.16, g_sw/lw = 0.65/0.03 (Q 2.76/0.01 as above).
+                  No cloud SW absorption, so no SW-driven cloud-top thermostat
+  rr_AT           as rr_AD with lw_solver = 'toon89'
 
 Check with Check_cloud_port_col.py (exact tests: Tcond formula, flags and extent,
 cloud tau formula, flag-only bit identity, per-layer g equivalence, expected FATAL;
@@ -99,6 +103,7 @@ CLD = dict(
     cld_r_part=0.2e-6, cld_rho_part=3.2e3, cld_f_cond=0.01,
 )
 SCAT = dict(cld_ssa_sw=0.99, cld_ssa_lw=0.5, cld_g_sw=0.5, cld_g_lw=0.5)
+RR   = dict(cld_ssa_sw=1.00, cld_ssa_lw=0.16, cld_g_sw=0.65, cld_g_lw=0.03)   # R&R 2019 Table 2, MgSiO3
 ABS  = dict(cld_ssa_sw=0.0, cld_ssa_lw=0.0, cld_g_sw=0.0, cld_g_lw=0.0, do_cld_sw_opacity=False)
 
 # name: (sw_solver, lw_solver, g_asym, cloud settings or None, expect_fail)
@@ -114,6 +119,8 @@ RUNS = {
     'scat_gsame_AD': ('adding',  'dda',     0.5, dict(extent='thick', **SCAT), False),
     'scat_C_gsame':  ('centred', 'centred', 0.5, dict(extent='thick', **SCAT), False),
     'scat_C_fatal':  ('centred', 'centred', 0.0, dict(extent='thick', **SCAT), True),
+    'rr_AD':         ('adding',  'dda',     0.0, dict(extent='thick', **RR), False),
+    'rr_AT':         ('adding',  'toon89',  0.0, dict(extent='thick', **RR), False),
 }
 
 LEVELS           = [40]
