@@ -40,6 +40,14 @@ Runs (all at each of --levels, default 40):
                   ssa_sw/lw = 1.00/0.16, g_sw/lw = 0.65/0.03 (Q 2.76/0.01 as above).
                   No cloud SW absorption, so no SW-driven cloud-top thermostat
   rr_AT           as rr_AD with lw_solver = 'toon89'
+  rr_w*_AD        omega_SW sensitivity of rr_AD (only cld_ssa_sw changes): 0.99999, 0.9999,
+                  0.99957, 0.999, 0.99. R&R's 1.00 is rounded: Mie for 0.2 um grains with
+                  their visible index (1.7 + 1e-4 i) gives 1 - omega = 3-5e-4 across the visible,
+                  0.99957 averaged over a 5300 K star (rr_w9996_AD). Two-stream estimate of the
+                  SW absorbed by a thick cloud: 1.2 / 3.8 / 7.5 / 12 / 32% of the incident flux.
+                  Run rr_w9996 and rr_w999 also at L80/L160 (the flicker grows with resolution):
+                    --only rr_w --levels 40
+                    --only rr_w9996 rr_w999_ --levels 80 160
 
 Check with Check_cloud_port_col.py (exact tests: Tcond formula, flags and extent,
 cloud tau formula, flag-only bit identity, per-layer g equivalence, expected FATAL;
@@ -104,6 +112,25 @@ CLD = dict(
 )
 SCAT = dict(cld_ssa_sw=0.99, cld_ssa_lw=0.5, cld_g_sw=0.5, cld_g_lw=0.5)
 RR   = dict(cld_ssa_sw=1.00, cld_ssa_lw=0.16, cld_g_sw=0.65, cld_g_lw=0.03)   # R&R 2019 Table 2, MgSiO3
+
+# omega_SW sensitivity of the R&R case: (run, cld_ssa_sw), ordered from 1.00 down
+OMEGA_RUNS = [('rr_AD', 1.0), ('rr_w99999_AD', 0.99999), ('rr_w9999_AD', 0.9999),
+              ('rr_w9996_AD', 0.99957), ('rr_w999_AD', 0.999), ('rr_w99_AD', 0.99)]
+OMEGA_MIE = 0.99957        # Mie band mean, 0.2 um grains, 1.7 + 1e-4 i, 5300 K star, 0.3-2 um
+
+
+def cloud_sw_absorbed_estimate(w, g):
+    """delta-Eddington two-stream estimate for a semi-infinite cloud: fraction of the incident
+    (diffuse) SW absorbed, and the e-folding depth of the absorption in unscaled tau."""
+    f = g * g
+    wp = (1 - f) * w / (1 - w * f)
+    gp = (g - f) / (1 - f)
+    g1 = (7 - wp * (4 + 3 * gp)) / 4
+    g2 = -(1 - wp * (4 - 3 * gp)) / 4
+    k = np.sqrt(max(g1 * g1 - g2 * g2, 0.0))
+    if k == 0.0:
+        return 0.0, np.inf
+    return 1 - abs(g2 / (g1 + k)), (1 / k) / (1 - w * f)
 ABS  = dict(cld_ssa_sw=0.0, cld_ssa_lw=0.0, cld_g_sw=0.0, cld_g_lw=0.0, do_cld_sw_opacity=False)
 
 # name: (sw_solver, lw_solver, g_asym, cloud settings or None, expect_fail)
@@ -122,6 +149,8 @@ RUNS = {
     'rr_AD':         ('adding',  'dda',     0.0, dict(extent='thick', **RR), False),
     'rr_AT':         ('adding',  'toon89',  0.0, dict(extent='thick', **RR), False),
 }
+for _run, _w in OMEGA_RUNS[1:]:
+    RUNS[_run] = ('adding', 'dda', 0.0, dict(extent='thick', **dict(RR, cld_ssa_sw=_w)), False)
 
 LEVELS           = [40]
 RUN_DAYS         = 60

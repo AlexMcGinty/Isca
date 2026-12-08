@@ -31,7 +31,17 @@ B. Atmospheric energy budget at the last daily mean. The surface is held at T_s
 C. Summary per run: cloud base/top, column cloud tau, TOA albedo, OLR, T at top/bottom,
    and whether the cloud base/top layer changed over the last 10 days.
 
+W. omega_SW sensitivity of the R&R MgSiO3 case (rr_AD, rr_w*_AD): albedo, OLR/F, SW absorbed
+   in the cloud (net SW below the cloud base minus above the cloud top, last daily mean, % of
+   insolation) next to the two-stream semi-infinite estimate, and two flicker measures:
+   partly cloudy layer-days in the last 10 daily means (0 < cld_flag < 1) and the spread of
+   the instantaneous cloud-top pressure over the last 20 records. Report only.
+
 Plots (default; --no-plots to skip), written to --outdir (default: this directory):
+  cloud_port_omega_L<L>.png  omega_SW sensitivity: T(p) for the series; albedo and cloud SW
+                           absorption vs 1 - omega (two-stream estimate dashed); flicker
+                           measures vs 1 - omega. omega = 1 is drawn at 1 - omega = 1e-6;
+                           dotted line: Mie band-mean omega
   cloud_port_TP_L<L>.png   T(p) at the last daily mean, four panels: absorbing LW cloud by
                            cld_extent; scattering cloud by solver; absorbing vs placeholder
                            scattering vs R&R 2019 MgSiO3 optics;
@@ -317,6 +327,112 @@ def plot_tp(L, outdir):
     return f
 
 
+X_OMEGA1 = 1e-6        # where omega = 1 sits on the log(1 - omega) axis
+
+
+def omega_metrics(name, L):
+    d = load(name, 'atmos_daily')
+    if d is None or 'cld_flag' not in d:
+        return None
+    last = lambda f: np.atleast_1d(d[f].values)[-1]
+    F = float(last('swdn_toa'))
+    flag = np.atleast_2d(d['cld_flag'].values)
+    part = int(np.sum((flag[-10:] > 0.001) & (flag[-10:] < 0.999)))
+    cl = np.where(flag[-1] > 0.001)[0]
+    sw_cld = np.nan
+    if cl.size and 'flux_sw' in d:
+        fsw = np.atleast_2d(d['flux_sw'].values)[-1]          # net SW, positive up, half levels
+        sw_cld = (fsw[cl.max() + 1] - fsw[cl.min()]) / F
+    spread = np.nan
+    i = load(name, 'atmos_inst')
+    if i is not None and 'cld_p_ctop' in i:
+        pt = np.atleast_1d(i['cld_p_ctop'].values)[-20:]
+        spread = (pt.max() - pt.min()) / 100.0
+    ph = half_levels(d, L)[-1]
+    return dict(albedo=float(last('swup_toa')) / F, olr=float(last('olr')) / F, sw_cld=sw_cld,
+                part=part, spread=spread, pm=0.5 * (ph[1:] + ph[:-1]),
+                T=np.atleast_2d(d['temp'].values)[-1], flag=flag[-1])
+
+
+def omega_section(L, outdir, plots_on):
+    rows = []
+    for run, w in E.OMEGA_RUNS:
+        name = E.exp_name(run, L)
+        if STATUS.get(name) != 'ok':
+            continue
+        m = omega_metrics(name, L)
+        if m is not None:
+            g = E.RUNS[run][3]['cld_g_sw']
+            m.update(run=run, w=w, est=E.cloud_sw_absorbed_estimate(min(w, 1 - 1e-12), g)[0])
+            rows.append(m)
+    if not rows:
+        return None
+    print('\nW. omega_SW sensitivity (R&R MgSiO3; only cld_ssa_sw changes)')
+    print(f"{'run':16s} {'omega_SW':>9s} {'albedo':>7s} {'OLR/F':>6s} {'SWcld%':>7s} {'est%':>6s} "
+          f"{'part.cloudy':>11s} {'ctop spread hPa':>15s}")
+    for m in rows:
+        print(f"{m['run']:16s} {m['w']:9.5f} {m['albedo']:7.3f} {m['olr']:6.3f} {100 * m['sw_cld']:7.2f} "
+              f"{100 * m['est']:6.2f} {m['part']:11d} {m['spread']:15.1f}")
+    print('  est: two-stream semi-infinite cloud, % of the SW incident on the cloud (rough)')
+    if not plots_on:
+        return None
+
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    cmap = plt.get_cmap('viridis')
+    fig, ax = plt.subplots(1, 3, figsize=(16, 5.6))
+    x = np.array([max(1 - m['w'], X_OMEGA1) for m in rows])
+    for j, m in enumerate(rows):
+        col = cmap(j / max(1, len(rows) - 1))
+        pb = m['pm'] / 1e5
+        ax[0].plot(m['T'], pb, color=col, lw=1.4, label=f"omega_SW = {m['w']:.5g}")
+        full, part = m['flag'] > 0.999, (m['flag'] > 0.001) & (m['flag'] <= 0.999)
+        ax[0].plot(m['T'][full], pb[full], 'o', ms=3, color=col)
+        ax[0].plot(m['T'][part], pb[part], 'o', ms=5, mfc='none', mec=col)
+    pm0 = rows[0]['pm']
+    ax[0].plot(E.tcond(pm0, E.CLD), pm0 / 1e5, color='0.4', ls='--', lw=1.0, label='Tcond')
+    ax[0].axhline(E.CLD['cld_thick_ptop'] / 1e5, color='0.6', lw=0.6, ls='-.')
+    ax[0].set_yscale('log')
+    ax[0].set_ylim(E.PS_PA / 1e5, pm0[0] / 1e5)
+    ax[0].set_xlabel('T (K)')
+    ax[0].set_ylabel('p (bar)')
+    ax[0].set_title('T(p), last daily mean (filled: cloudy all day; open: part of the day)', fontsize=9)
+    ax[0].legend(fontsize=7.5, loc='lower left')
+
+    xe = np.logspace(-6, -1.7, 60)
+    est = [E.cloud_sw_absorbed_estimate(1 - v, 0.65)[0] for v in xe]
+    ax[1].plot(x, [m['albedo'] for m in rows], 'o-', color='tab:blue', label='albedo')
+    ax[1].plot(x, [m['sw_cld'] for m in rows], 's-', color='tab:red', label='SW absorbed in cloud / insolation')
+    ax[1].plot(xe, est, '--', color='tab:red', lw=0.9, label='two-stream estimate (semi-infinite)')
+    ax[1].set_ylabel('fraction of insolation')
+    ax[1].set_title('Albedo and cloud SW absorption', fontsize=9)
+    ax[1].legend(fontsize=7.5)
+    ax[2].plot(x, [m['part'] for m in rows], 'o-', color='tab:purple', label='partly cloudy layer-days (last 10 d)')
+    ax2 = ax[2].twinx()
+    ax2.plot(x, [m['spread'] for m in rows], 's--', color='tab:green', label='cloud-top spread (hPa, last 20 records)')
+    ax[2].set_ylabel('layer-days')
+    ax2.set_ylabel('hPa')
+    ax[2].set_title('Flicker measures', fontsize=9)
+    h1, l1 = ax[2].get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax[2].legend(h1 + h2, l1 + l2, fontsize=7.5, loc='upper left')
+    for a in ax[1:]:
+        a.set_xscale('log')
+        a.set_xlim(5e-7, 2e-2)
+        a.axvline(1 - E.OMEGA_MIE, color='0.5', ls=':', lw=1.0)
+        a.set_xlabel('1 - omega_SW  (omega = 1 drawn at 1e-6; dotted: Mie band mean)')
+        a.grid(alpha=0.3, which='both', lw=0.4)
+    fig.suptitle(f'TOI-561b cloud-port column, L{L}: omega_SW sensitivity of the R&R 2019 MgSiO3 cloud '
+                 f'(omega_LW 0.16, g 0.65/0.03)', fontsize=10)
+    fig.tight_layout()
+    os.makedirs(outdir, exist_ok=True)
+    f = os.path.join(outdir, f'cloud_port_omega_L{L}.png')
+    fig.savefig(f, dpi=130)
+    plt.close(fig)
+    return f
+
+
 def summary(names):
     print('\nC. Summary (last daily mean; cloud from the last instantaneous record)')
     print(f"{'run':38s} {'p_base':>8s} {'p_top':>8s} {'tau_lw':>7s} {'tau_sw':>8s} {'albedo':>6s} "
@@ -409,6 +525,9 @@ if __name__ == '__main__':
             f = plot_tp(L, a.outdir)
             if f:
                 plots.append(f)
+        f = omega_section(L, a.outdir, not a.no_plots)
+        if f:
+            plots.append(f)
 
     nfail = sum(1 for r in results if r[2] == 'FAIL')
     npass = sum(1 for r in results if r[2] == 'PASS')
