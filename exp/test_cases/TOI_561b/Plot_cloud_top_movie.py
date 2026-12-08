@@ -15,7 +15,7 @@ Maps are centred on the substellar point. With do_closein the substellar point i
 lon = 180 (see the to-do list findings); terminators at lon = 90 and 270.
 
 Usage
-  python Plot_cloud_top_movie.py                          # h2o_1bar_cld_AD, all segments
+  python Plot_cloud_top_movie.py                          # h2o_1bar_cld_rr_AD, all segments
   python Plot_cloud_top_movie.py --runs 20 40             # segments 20-40 only
   python Plot_cloud_top_movie.py --every 2 --fps 12       # every 2nd frame
   python Plot_cloud_top_movie.py --xsec                   # also the cross-section movie
@@ -241,7 +241,7 @@ def xsec_movie(run, first, last, outdir, fps):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='Cloud-top movies for H2O_cloud_3d.py runs')
-    ap.add_argument('run', nargs='?', default='h2o_1bar_cld_AD')
+    ap.add_argument('run', nargs='?', default='h2o_1bar_cld_rr_AD')
     ap.add_argument('--runs', type=int, nargs=2, metavar=('FIRST', 'LAST'), default=(None, None),
                     help='segment range to use')
     ap.add_argument('--every', type=int, default=1, help='use every N-th frame')

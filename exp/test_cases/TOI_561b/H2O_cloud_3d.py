@@ -13,8 +13,20 @@ the column ran away to the model top). Watch the top levels: the sponge is alrea
 point of the clear-sky runs.
 
 Cloud parameters: TOI_561b_grey_cloud.py values (cld_mh = 100, cld_x_gas = 1e-3,
-Q_lw = 0.01, Q_sw = 2.76, r = 0.2 um, rho = 3200 kg/m3, f_cond = 0.01) with the placeholder
-scattering properties of the column test (ssa_sw / ssa_lw = 0.99 / 0.5, g = 0.5).
+Q_lw = 0.01, Q_sw = 2.76, r = 0.2 um, rho = 3200 kg/m3, f_cond = 0.01). Scattering
+properties per run (OPTICS):
+  'rr'          Roman & Rauscher (2019) Table 2 MgSiO3, with omega_SW from Mie instead of the
+                rounded 1.00: ssa_sw / ssa_lw = 0.99957 / 0.16, g = 0.65 / 0.03. Mie for 0.2 um
+                grains with R&R's visible index (1.7 + 1e-4 i), band mean over a 5300 K star.
+                Column test (Scatter_cloud_port_col.py, rr_w9996_AD): steady cloud, no
+                cloud-top flicker at L40-L160 (it starts between omega_SW = 0.999 and 0.99),
+                albedo 0.916 vs 0.955 at omega_SW = 1.00, 7.7% of the SW absorbed in the cloud
+  'placeholder' the first runs' values (ssa_sw / ssa_lw = 0.99 / 0.5, g = 0.5): the column
+                showed a cloud-top thermostat with flags flickering at Tcond
+The *_cld_rr_AD runs are the default; the *_cld_AD runs keep the placeholder optics so that
+existing segments resume with the optics they started with. The column tests used
+cld_extent = 'thick' (10 hPa cap); a free cloud top with the R&R optics has not been tested
+in the column.
 
 Output, besides the 400-min means of H2O_scatter_3d.py (atmos_10period, now with the cloud
 fields):
@@ -29,9 +41,10 @@ namelist initial state (T = 2000 K everywhere, i.e. cloudy everywhere at step 1)
 
 Usage
   python H2O_cloud_3d.py --dry-run               # namelist + start point, no Isca
-  python H2O_cloud_3d.py                         # h2o_1bar_cld_AD, N_RUNS segments
+  python H2O_cloud_3d.py                         # h2o_1bar_cld_rr_AD, N_RUNS segments
   python H2O_cloud_3d.py --segments 10           # stop after 10 segments (resume later)
-  python H2O_cloud_3d.py h2o_10bar_cld_AD        # optional 10 bar version
+  python H2O_cloud_3d.py h2o_10bar_cld_rr_AD     # optional 10 bar version
+  python H2O_cloud_3d.py h2o_1bar_cld_AD         # placeholder optics (first run)
   python H2O_cloud_3d.py --cold-start
 Rerunning resumes from the last finished segment. The compile shares the lock of
 H2O_scatter_3d_solvers.py; do not change or pull the code while a run is going.
@@ -51,12 +64,14 @@ N_RUNS = 60                       # x 4000 min = 167 days (tau_rad ~ 0.5 d at 1 
 MOVIE_MINUTES = 60                # instantaneous 2D frames (rotation period 643 min)
 SNAP3D_MINUTES = 400
 
-# name: (Ps [bar], levels, clear run to start from)
+# name: (Ps [bar], levels, clear run to start from, cloud optics)
 RUNS = {
-    'h2o_1bar_cld_AD':  (1,  40, 'h2o_1bar_AD'),
-    'h2o_10bar_cld_AD': (10, 40, 'h2o_10bar_AD'),
+    'h2o_1bar_cld_rr_AD':  (1,  40, 'h2o_1bar_AD', 'rr'),
+    'h2o_10bar_cld_rr_AD': (10, 40, 'h2o_10bar_AD', 'rr'),
+    'h2o_1bar_cld_AD':     (1,  40, 'h2o_1bar_AD', 'placeholder'),
+    'h2o_10bar_cld_AD':    (10, 40, 'h2o_10bar_AD', 'placeholder'),
 }
-DEFAULT_RUNS = ['h2o_1bar_cld_AD']
+DEFAULT_RUNS = ['h2o_1bar_cld_rr_AD']
 
 CLOUD = {
     'cld_species': 'MgSiO3',
@@ -67,7 +82,10 @@ CLOUD = {
     'cld_x_gas': 1e-3, 'cld_mu_gas': 100.8,
     'cld_Q_lw_eff': 0.01, 'cld_Q_sw_eff': 2.76,
     'cld_r_part': 0.2e-6, 'cld_rho_part': 3.2e3, 'cld_f_cond': 0.01,
-    'cld_ssa_sw': 0.99, 'cld_ssa_lw': 0.5, 'cld_g_sw': 0.5, 'cld_g_lw': 0.5,
+}
+OPTICS = {
+    'rr':          {'cld_ssa_sw': 0.99957, 'cld_ssa_lw': 0.16, 'cld_g_sw': 0.65, 'cld_g_lw': 0.03},
+    'placeholder': {'cld_ssa_sw': 0.99, 'cld_ssa_lw': 0.5, 'cld_g_sw': 0.5, 'cld_g_lw': 0.5},
 }
 CLD_2D = ['cld_p_ctop', 'cld_p_cbase']
 CLD_3D = ['cld_flag', 'cld_tau_sw', 'cld_tau_lw', 'cld_tcond']
@@ -75,7 +93,7 @@ CLD_3D = ['cld_flag', 'cld_tau_sw', 'cld_tau_lw', 'cld_tcond']
 
 # ----------------------------------------------------------------------------
 def build(name):
-    ps_bar, nlev, _ = RUNS[name]
+    ps_bar, nlev, _, optics = RUNS[name]
     kth, kv, _ = R.get_opacities()
     rad_mod, flag, rad = R.rad_namelist('scatter', ps_bar, kth, kv)
     nml = {**R.base_namelist(ps_bar, nlev), **copy.deepcopy(rad)}
@@ -84,6 +102,7 @@ def build(name):
     sr['sw_solver'] = 'adding'
     sr['lw_solver'] = 'dda'
     sr.update(CLOUD)
+    sr.update(OPTICS[optics])
     return rad_mod, nml
 
 
