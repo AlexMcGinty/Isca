@@ -9,8 +9,15 @@ cloud top is set by condensation alone (no cld_thick_ptop cap). The column test
 (Scatter_cloud_port_col.py) showed what to expect: a fully cloudy, cold deep cloud; above it
 a partly cloudy layer pinned to Tcond whose flags switch on and off from step to step; and,
 with no cap, cloud wherever the upper atmosphere is below Tcond (with an absorbing LW cloud
-the column ran away to the model top). Watch the top levels: the sponge is already the weak
-point of the clear-sky runs.
+the column ran away to the model top). Watch the top levels: instantaneous winds stay at
+4-10 km/s below 50 Pa with any sponge (the flow there is physical, see H2O_sponge_3d.py).
+
+Sponge (SPONGE): the *_cld_rr_AD runs use sp2 from the Dec 8 sponge test (H2O_sponge_3d.py):
+trayfric = -0.01 (14 min) with sponge_pbottom = 260 Ps Pa and do_conserve_energy unchanged.
+It clears 5-52 Pa (<= 2.6 km/s) with no measurable change below 0.01 bar. The placeholder
+*_cld_AD runs keep the base control sponge (trayfric = -0.5) so existing segments resume
+unchanged. All runs set issue_oor_warnings = .false. (|u| exceeds the registered 1e4 m/s
+range at the top levels and diag_manager would warn every step).
 
 Cloud parameters: TOI_561b_grey_cloud.py values (cld_mh = 100, cld_x_gas = 1e-3,
 Q_lw = 0.01, Q_sw = 2.76, r = 0.2 um, rho = 3200 kg/m3, f_cond = 0.01). Scattering
@@ -87,6 +94,11 @@ OPTICS = {
     'rr':          {'cld_ssa_sw': 0.99957, 'cld_ssa_lw': 0.16, 'cld_g_sw': 0.65, 'cld_g_lw': 0.03},
     'placeholder': {'cld_ssa_sw': 0.99, 'cld_ssa_lw': 0.5, 'cld_g_sw': 0.5, 'cld_g_lw': 0.5},
 }
+# damping_driver_nml overrides per optics; None = base_namelist control sponge
+SPONGE = {
+    'rr':          {'trayfric': -0.01},           # sp2 (H2O_sponge_3d.py, Dec 8)
+    'placeholder': None,                          # sp0, as the existing segments started
+}
 CLD_2D = ['cld_p_ctop', 'cld_p_cbase']
 CLD_3D = ['cld_flag', 'cld_tau_sw', 'cld_tau_lw', 'cld_tcond']
 
@@ -98,6 +110,9 @@ def build(name):
     rad_mod, flag, rad = R.rad_namelist('scatter', ps_bar, kth, kv)
     nml = {**R.base_namelist(ps_bar, nlev), **copy.deepcopy(rad)}
     nml['idealized_moist_phys_nml'][flag] = True
+    if SPONGE[optics]:
+        nml['damping_driver_nml'].update(SPONGE[optics])
+    nml['diag_manager_nml']['issue_oor_warnings'] = False
     sr = nml['two_stream_scatter_rad_nml']
     sr['sw_solver'] = 'adding'
     sr['lw_solver'] = 'dda'
