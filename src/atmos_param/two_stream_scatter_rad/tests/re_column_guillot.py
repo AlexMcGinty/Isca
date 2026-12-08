@@ -1,0 +1,62 @@
+"""
+Compare re_column radiative-equilibrium profiles with the Guillot (2010) Eq. 27 profile for the
+same grey opacities (the 'eddington' closure, a = 3/2, b = 2, no internal heat flux):
+
+    2 sigma T^4 = F0 [1 + (a mu / gamma)(1 - e) + (gamma / (b mu)) e],
+    e = exp(-gamma tau / mu),  tau = kappa_th p / g,  gamma = kappa_v / kappa_th
+
+F0 is the absorbed SW flux. In radiative equilibrium over a black surface with omega = 0 it equals
+the OLR, so it is taken from each file's header as OLR = (OLR/ins) * ins: the comparison does not
+depend on the insolation convention. kappa_th, kappa_v (planet units, as passed to re_column), mu0 and
+g must match the re_column call.
+
+Usage (in the re_column build directory):
+  ./re_column dda     160 10 D.txt 0.5 1.2477e-3 5.1637e-4
+  ./re_column toon89  160 10 T.txt 0.5 1.2477e-3 5.1637e-4
+  ./re_column centred 160 10 C.txt 0.5 1.2477e-3 5.1637e-4
+  python3 re_column_guillot.py D.txt T.txt C.txt --kth 1.2477e-3 --kv 5.1637e-4 --mu 0.5
+"""
+import argparse
+import numpy as np
+
+SIGMA = 5.670374419e-8
+GRAV_PL = 6.67e-11 * 2.24 * 5.972e24 / (1.4195 * 6.371e6) ** 2   # as in re_column.f90
+
+
+def read(f):
+    with open(f) as fh:
+        head = fh.readline().split(':')[1].split()
+    olr = float(head[0]) * float(head[2])               # OLR/ins * ins
+    d = np.loadtxt(f)                                   # '#' header skipped
+    return d[:, 0], d[:, 1], olr
+
+
+def guillot(p, kth, kv, mu, F0, g=GRAV_PL, a=1.5, b=2.0):
+    gam = kv / kth
+    tau = kth * p / g
+    e = np.exp(-gam * tau / mu)
+    return (F0 / (2 * SIGMA) * (1 + (a * mu / gam) * (1 - e) + (gam / (b * mu)) * e)) ** 0.25
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('files', nargs='+')
+    ap.add_argument('--kth', type=float, default=1.2477e-3)
+    ap.add_argument('--kv', type=float, default=5.1637e-4)
+    ap.add_argument('--mu', type=float, default=0.5)
+    ap.add_argument('--pmin', type=float, default=1.0, help='ignore levels above this pressure [Pa]')
+    a = ap.parse_args()
+    print(f'Guillot Eq. 27 (eddington), kappa_th = {a.kth:.4e}, kappa_v = {a.kv:.4e}, mu = {a.mu}, '
+          f'g = {GRAV_PL:.3f}')
+    print(f"{'file':14s} {'F0 [W/m2]':>11s} {'rms dT':>8s} {'max |dT|':>9s} {'at p [bar]':>10s} "
+          f"{'dT deep':>8s} {'dT top':>7s}")
+    for f in a.files:
+        p, T, F0 = read(f)
+        m = p >= a.pmin
+        d = T[m] - guillot(p[m], a.kth, a.kv, a.mu, F0)
+        w = np.gradient(p[m])
+        rms = np.sqrt(np.sum(w * d ** 2) / np.sum(w))
+        k = np.argmax(np.abs(d))
+        print(f'{f:14s} {F0:11.4e} {rms:8.2f} {abs(d[k]):9.2f} {p[m][k] / 1e5:10.4f} '
+              f'{d[-1]:8.2f} {d[0]:7.2f}')
+    print('dT = re_column - Guillot; rms is mass-weighted; deep = lowest level, top = highest level used')
