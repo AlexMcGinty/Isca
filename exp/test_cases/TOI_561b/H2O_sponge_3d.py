@@ -24,6 +24,13 @@ Runs: restart from the newest restart of the spun-up h2o_1bar_AD, one change at 
   h2o_1bar_AD_sp3     sp1 + sponge_pbottom = 1040 Ps Pa (4x)        deeper, smoother ramp
   h2o_1bar_AD_sp4     sp1 + do_conserve_energy = .false.            is the kink dissipation heating?
   h2o_1bar_AD_sp5     spectral damping_coeff x 4                    grid-scale horizontal damping
+  h2o_1bar_AD_sp6     trayfric = -0.05, sponge_pbottom = 520 Ps Pa  ramp ending just below the spikes
+  h2o_1bar_AD_sp7     trayfric = -0.01, sponge_pbottom = 520 Ps Pa  as sp6, 5x stronger
+sp6 / sp7 were added after the first 14 days of sp0-sp5: the spikes reach 7-10 km/s down to
+162 Pa (level 6); sp1/sp2 leave them there (sp2 pushes them to 93-162 Pa), while sp3
+(p_b 1040 Pa) removes them everywhere but also damps 255-666 Pa and changes the circulation
+below the sponge (day/night OLR ratio -0.11 vs noise 0.01, rms dT 20 K vs 14 K). A ramp ending
+at ~520 Pa damps all six spike levels and barely touches 400 Pa and below.
 Rayleigh friction is applied explicitly: rate x dt <= 1/(0.01 d) x 5 s = 0.006, stable.
 Not tested here: lowering the model top (scale_heights 10 -> 8) changes the grid, so it needs a
 cold start and a full spin-up; keep it as a fallback.
@@ -38,7 +45,8 @@ Usage
   python H2O_sponge_3d.py --dry-run                 # namelist differences + start point
   python H2O_sponge_3d.py h2o_1bar_AD_sp1           # one run, N_SEG segments (resumes)
   python H2O_sponge_3d.py --segments 5 ...          # stop after 5 segments
-  sbatch run_h2o_sponge_3d.sh                       # all six as a SLURM array
+  sbatch run_h2o_sponge_3d.sh                       # all eight as a SLURM array
+  sbatch --array=6-7 run_h2o_sponge_3d.sh           # sp6 and sp7 only
 Only the compile is serialised (the grey-codebase lock of H2O_scatter_3d_solvers.py). Do not
 change or pull the code while runs are going.
 """
@@ -68,6 +76,8 @@ RUNS = {
     'h2o_1bar_AD_sp3': {'trayfric': -0.05, 'sponge_pbottom_per_bar': 1040.},
     'h2o_1bar_AD_sp4': {'trayfric': -0.05, 'do_conserve_energy': False},
     'h2o_1bar_AD_sp5': {'damping_coeff': 4 * DAMPING_COEFF_DEFAULT},
+    'h2o_1bar_AD_sp6': {'trayfric': -0.05, 'sponge_pbottom_per_bar': 520.},
+    'h2o_1bar_AD_sp7': {'trayfric': -0.01, 'sponge_pbottom_per_bar': 520.},
 }
 DESCRIPTION = {
     'h2o_1bar_AD_sp0': 'control (trayfric -0.5, p_b 260 Pa)',
@@ -76,6 +86,8 @@ DESCRIPTION = {
     'h2o_1bar_AD_sp3': 'trayfric -0.05, p_b 1040 Pa',
     'h2o_1bar_AD_sp4': 'trayfric -0.05, no dissipation heating',
     'h2o_1bar_AD_sp5': 'spectral damping_coeff x 4',
+    'h2o_1bar_AD_sp6': 'trayfric -0.05, p_b 520 Pa',
+    'h2o_1bar_AD_sp7': 'trayfric -0.01, p_b 520 Pa',
 }
 
 
