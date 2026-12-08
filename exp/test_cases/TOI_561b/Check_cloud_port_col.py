@@ -78,9 +78,18 @@ def load(name, kind):
     files = seg_files(name, kind)
     if not files:
         return None
-    # concatenate only time-dependent variables (bk, pk etc. are taken from the first file)
-    ds = xr.open_mfdataset(files, combine='by_coords', decode_times=False,
-                           data_vars='minimal', coords='minimal', compat='override')
+    # concatenate only time-dependent variables (bk, pk etc. are taken from the first file).
+    # Cell bounds (lonb, latb) are not used; dropping them and join='override' avoids aligning
+    # them across segments (a single column can carry duplicate bound values).
+    try:
+        ds = xr.open_mfdataset(files, combine='by_coords', decode_times=False,
+                               data_vars='minimal', coords='minimal', compat='override',
+                               join='override', drop_variables=['lonb', 'latb'])
+    except Exception as e:                                  # noqa: BLE001
+        print(f'  could not read {name} {kind}: {type(e).__name__}: {e}')
+        for f in files:
+            print(f'     {f}')
+        return None
     return ds.squeeze(drop=True).load()
 
 
