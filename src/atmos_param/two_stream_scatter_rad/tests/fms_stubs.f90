@@ -112,7 +112,16 @@ end subroutine
 end module
 
 module diag_manager_mod
+! Stub diag_manager. Registered fields get ids by name; send_data keeps the last field
+! sent, so tests can read diagnostics back with get_diag (2D fields as (:,:,1)).
 implicit none
+type field_store
+  real, allocatable :: f(:,:,:)
+end type
+integer, parameter :: max_diag = 200
+character(len=64) :: diag_names(max_diag) = ''
+integer :: ndiag = 0
+type(field_store) :: store(max_diag)
 interface register_diag_field
   module procedure reg_axes, reg_scalar
 end interface
@@ -120,26 +129,42 @@ interface send_data
   module procedure sd0, sd2, sd3
 end interface
 contains
+integer function diag_id(n)
+  character(len=*), intent(in) :: n
+  integer :: i
+  do i = 1, ndiag
+    if (trim(diag_names(i)) == trim(n)) then
+      diag_id = i; return
+    end if
+  end do
+  ndiag = ndiag + 1
+  diag_names(ndiag) = n
+  diag_id = ndiag
+end function
 integer function reg_axes(m, n, axes, t, l, u, missing_value)
   use time_manager_mod
   character(len=*), intent(in) :: m, n, l, u
   integer, intent(in) :: axes(:)
   type(time_type), intent(in) :: t
   real, intent(in), optional :: missing_value
-  reg_axes = 0
+  reg_axes = diag_id(n)
 end function
 integer function reg_scalar(m, n, t, l, u, missing_value)
   use time_manager_mod
   character(len=*), intent(in) :: m, n, l, u
   type(time_type), intent(in) :: t
   real, intent(in), optional :: missing_value
-  reg_scalar = 0
+  reg_scalar = diag_id(n)
 end function
 logical function sd0(id, f, t)
   use time_manager_mod
   integer, intent(in) :: id
   real, intent(in) :: f
   type(time_type), intent(in) :: t
+  if (id > 0) then
+    if (allocated(store(id)%f)) deallocate(store(id)%f)
+    allocate(store(id)%f(1,1,1)); store(id)%f = f
+  end if
   sd0 = .true.
 end function
 logical function sd2(id, f, t)
@@ -147,6 +172,10 @@ logical function sd2(id, f, t)
   integer, intent(in) :: id
   real, intent(in) :: f(:,:)
   type(time_type), intent(in) :: t
+  if (id > 0) then
+    if (allocated(store(id)%f)) deallocate(store(id)%f)
+    allocate(store(id)%f(size(f,1), size(f,2), 1)); store(id)%f(:,:,1) = f
+  end if
   sd2 = .true.
 end function
 logical function sd3(id, f, t)
@@ -154,7 +183,24 @@ logical function sd3(id, f, t)
   integer, intent(in) :: id
   real, intent(in) :: f(:,:,:)
   type(time_type), intent(in) :: t
+  if (id > 0) then
+    if (allocated(store(id)%f)) deallocate(store(id)%f)
+    allocate(store(id)%f(size(f,1), size(f,2), size(f,3))); store(id)%f = f
+  end if
   sd3 = .true.
+end function
+function get_diag(n) result(f)
+  character(len=*), intent(in) :: n
+  real, allocatable :: f(:,:,:)
+  integer :: i
+  do i = 1, ndiag
+    if (trim(diag_names(i)) == trim(n)) then
+      if (allocated(store(i)%f)) then
+        f = store(i)%f; return
+      end if
+    end if
+  end do
+  allocate(f(0,0,0))
 end function
 end module
 

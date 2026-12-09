@@ -109,6 +109,31 @@
 !!      cloud scatters in the solver instead.                        !!
 !!    * Diagnostics: cld_tcond, cld_cond_flag, cld_flag,             !!
 !!      cld_p_cbase, cld_p_ctop, cld_mgas, cld_tau_lw, cld_tau_sw.   !!
+!!  - v1.9: vapour supply option cld_vapour (default 'constant' =    !!
+!!    v1.8, bit-identical). The condensation curve read as a         !!
+!!    saturation curve gives the saturation vapour fraction relative !!
+!!    to cld_x_gas: r_sat = x_sat/x_gas = P*(T)/P, log10 P*(bar) =   !!
+!!    (cld_A - cld_mh_coeff log10 cld_mh - cld_B/T)/cld_p_coeff, so  !!
+!!    r_sat = 1 exactly at T = Tcond. Condensing fraction e (cloud   !!
+!!    mass = e x_gas in the R&R m_g; cld_flag = 1 where e > 0):      !!
+!!    * 'constant' : e = 1 where T < Tcond (v1.8)                    !!
+!!    * 'excess'   : e = max(1 - r_sat, 0): same flags, tau grows    !!
+!!      smoothly from 0 at Tcond to the v1.8 value well below it     !!
+!!    * 'cold_trap': column cold trap with condensate settling       !!
+!!      (Ackerman & Marley 2001, L = H). q_t = total condensible     !!
+!!      (vapour + condensate) / x_gas enters the bottom layer at 1   !!
+!!      and is carried up; where it exceeds r_sat the excess         !!
+!!      (condensate) settles out:                                    !!
+!!        dq_t / d ln(1/p) = -cld_f_sed max(q_t - r_sat, 0),         !!
+!!      integrated between full levels in two exact half-steps, each !!
+!!      relaxing toward that level's r_sat; e = max(q_t - r_sat, 0). !!
+!!      Vapour above a cold layer cannot exceed what got through it. !!
+!!      cld_f_sed = 0 is 'excess'; cld_f_sed -> inf the pure vapour  !!
+!!      trap (q_t = smallest r_sat below; its condensate would scale !!
+!!      with layer thickness, so a finite f_sed is used). Far below  !!
+!!      Tcond e = (p/p_bottom)**cld_f_sed. No horizontal transport:  !!
+!!      the no-transport limit ('constant' = unlimited supply).      !!
+!!    Diagnostics cld_qt_frac (q_t) and cld_cond_frac (e).           !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -274,6 +299,13 @@ real    :: cld_thin_nscale = 1.0     ! scale heights above cloud base for 'thin'
 integer, parameter :: CLD_EXT_NONE = 0, CLD_EXT_THICK = 1, CLD_EXT_THIN = 2
 integer :: cld_ext = CLD_EXT_NONE
 
+! v1.9: vapour supply ('constant' | 'excess' | 'cold_trap'; see the header)
+character(len=16) :: cld_vapour = 'constant'
+integer, parameter :: CLD_VAP_CONSTANT = 0, CLD_VAP_EXCESS = 1, CLD_VAP_COLD_TRAP = 2
+integer :: cld_vap = CLD_VAP_CONSTANT
+real    :: cld_f_sed = 1.0                     ! 'cold_trap': sedimentation efficiency (A&M 2001)
+real, parameter :: cld_log10_rsat_max = 30.0   ! clamp on log10(r_sat) (avoids overflow)
+
 ! cloud optical depth (Roman & Rauscher 2019, ApJ 872, 1, Eqs. 1-2)
 logical :: do_cld_lw_opacity = .false.
 logical :: do_cld_sw_opacity = .false.
@@ -297,6 +329,7 @@ real    :: cld_g_lw   = 0.0
 real, parameter :: universal_gas_const = 8314.4621
 
 real, allocatable, dimension(:,:,:) :: tcond_cld, cld_flag, cld_cond_flag
+real, allocatable, dimension(:,:,:) :: qt_frac_cld, cond_frac_cld    ! v1.9: q_t and e
 real, allocatable, dimension(:,:,:) :: mgas_cld, tau_lw_cld, tau_sw_cld
 real, allocatable, dimension(:,:)   :: p_cbase_cld, p_ctop_cld   ! Pa, 0 if cloud-free
 
@@ -347,7 +380,7 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            test_cld_ssa_sw, test_cld_ssa_lw, &
            cld_species, &
            do_cld_condensation, cld_mh, cld_A, cld_B, cld_p_coeff, cld_mh_coeff, &
-           cld_extent, cld_thick_ptop, cld_thin_nscale, &
+           cld_extent, cld_thick_ptop, cld_thin_nscale, cld_vapour, cld_f_sed, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
            cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw
@@ -363,7 +396,7 @@ integer :: id_olr, id_swdn_sfc, id_swdn_toa, id_swup_toa, &
            id_flux_lw_up, id_flux_lw_down, id_flux_sw_up, id_flux_sw_down, &
            id_flux_sw_down_direct, id_co2, &
            id_tcond_cld, id_cld_cond_flag, id_cld_flag, id_p_cbase_cld, id_p_ctop_cld, &
-           id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld
+           id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld, id_qt_frac_cld, id_cond_frac_cld
 
 character(len=18), parameter :: mod_name = 'two_stream_scatter'
 
@@ -507,6 +540,21 @@ case default
 end select
 if (cld_ext /= CLD_EXT_NONE .and. .not. do_cld_condensation) &
   call error_mesg('two_stream_scatter_rad','cld_extent /= "none" requires do_cld_condensation = .true.', FATAL)
+select case (uppercase(trim(cld_vapour)))
+case ('CONSTANT')
+  cld_vap = CLD_VAP_CONSTANT
+case ('EXCESS')
+  cld_vap = CLD_VAP_EXCESS
+case ('COLD_TRAP')
+  cld_vap = CLD_VAP_COLD_TRAP
+case default
+  call error_mesg('two_stream_scatter_rad','cld_vapour must be "constant", "excess" or "cold_trap".', FATAL)
+end select
+if (cld_vap /= CLD_VAP_CONSTANT .and. .not. do_cld_condensation) &
+  call error_mesg('two_stream_scatter_rad','cld_vapour /= "constant" requires do_cld_condensation = .true.', FATAL)
+if (cld_vap /= CLD_VAP_CONSTANT .and. cld_p_coeff <= 0.0) &
+  call error_mesg('two_stream_scatter_rad','cld_vapour /= "constant" requires cld_p_coeff > 0.', FATAL)
+if (cld_f_sed < 0.0) call error_mesg('two_stream_scatter_rad','cld_f_sed must be >= 0.', FATAL)
 if (cld_thick_ptop <= 0.0 .or. cld_thin_nscale <= 0.0) &
   call error_mesg('two_stream_scatter_rad','cld_thick_ptop and cld_thin_nscale must be positive.', FATAL)
 if ((do_cld_lw_opacity .or. do_cld_sw_opacity) .and. .not. do_cld_condensation) &
@@ -533,7 +581,9 @@ if (do_cld_sw_opacity .and. sw_solver_flag == SOLVER_CENTRED .and. cld_ssa_sw > 
 if (do_cld_lw_opacity .and. lw_solver_flag == SOLVER_CENTRED .and. cld_ssa_lw > 0.0 .and. cld_g_lw /= g_asym) &
   call error_mesg('two_stream_scatter_rad','scattering LW cloud with cld_g_lw /= g_asym needs lw_solver = "dda" or "toon89".', FATAL)
 if (do_cld_condensation .and. mpp_pe() == 0) then
-  write(*,'(a)') ' two_stream_scatter_rad: '//trim(cld_species)//' clouds, extent '//trim(cld_extent)
+  write(*,'(a)') ' two_stream_scatter_rad: '//trim(cld_species)//' clouds, extent '//trim(cld_extent)// &
+       ', vapour '//trim(cld_vapour)
+  if (cld_vap == CLD_VAP_COLD_TRAP) write(*,'(a,f9.4)') ' two_stream_scatter_rad: cold trap, cld_f_sed =', cld_f_sed
   if (do_cld_sw_opacity) write(*,'(a,3f9.4)') ' two_stream_scatter_rad: cloud SW Q, ssa, g =', &
        cld_Q_sw_eff, cld_ssa_sw, cld_g_sw
   if (do_cld_lw_opacity) write(*,'(a,3f9.4)') ' two_stream_scatter_rad: cloud LW Q, ssa, g =', &
@@ -622,6 +672,8 @@ if (do_cld_condensation) then
   allocate (tcond_cld      (ie-is+1, je-js+1, num_levels))
   allocate (cld_flag       (ie-is+1, je-js+1, num_levels))
   allocate (cld_cond_flag  (ie-is+1, je-js+1, num_levels))
+  allocate (qt_frac_cld    (ie-is+1, je-js+1, num_levels))
+  allocate (cond_frac_cld  (ie-is+1, je-js+1, num_levels))
   allocate (p_cbase_cld    (ie-is+1, je-js+1))
   allocate (p_ctop_cld     (ie-is+1, je-js+1))
 endif
@@ -747,6 +799,14 @@ endif
     register_diag_field ( mod_name, 'cld_p_ctop', axes(1:2), Time, &
                trim(cld_species)//' cloud top pressure (0 if cloud-free)', &
                'Pa', missing_value=missing_value              )
+    id_qt_frac_cld = &
+    register_diag_field ( mod_name, 'cld_qt_frac', axes(1:3), Time, &
+               trim(cld_species)//' total condensible (vapour + condensate), fraction of cld_x_gas (v1.9)', &
+               'none', missing_value=missing_value            )
+    id_cond_frac_cld = &
+    register_diag_field ( mod_name, 'cld_cond_frac', axes(1:3), Time, &
+               trim(cld_species)//' condensing fraction of cld_x_gas used for the cloud mass (v1.9)', &
+               'none', missing_value=missing_value            )
     id_mgas_cld = &
     register_diag_field ( mod_name, 'cld_mgas', axes(1:3), Time, &
                'Mass of condensible gas ('//trim(cld_species)//' cloud) per unit area in cloudy cells', &
@@ -1347,7 +1407,8 @@ subroutine two_stream_scatter_rad_end
   deallocate (coszen           )
   deallocate (fracsun          )
 
-  if (do_cld_condensation) deallocate (tcond_cld, cld_flag, cld_cond_flag, p_cbase_cld, p_ctop_cld)
+  if (do_cld_condensation) deallocate (tcond_cld, cld_flag, cld_cond_flag, p_cbase_cld, p_ctop_cld, &
+                                       qt_frac_cld, cond_frac_cld)
   if (do_cld_lw_opacity .or. do_cld_sw_opacity) deallocate (mgas_cld, tau_lw_cld, tau_sw_cld)
 
 if(do_read_co2)call interpolator_end(co2_interp)
@@ -1466,13 +1527,24 @@ subroutine cld_condensation(p_half, t, Time_diag)
 !      'none' : p_lim = 0;  'thick': p_lim = cld_thick_ptop;
 !      'thin' : p_lim = p_base * exp(-cld_thin_nscale)
 !    Cells between the base and p_lim are cloudy only where T < Tcond.
+! v1.9: before 2), the vapour supply option sets the condensing fraction e
+!    (cond_frac_cld) and cld_flag = 1 where e > 0 (see the header):
+!      r_sat = 10**((cld_A - cld_mh_coeff log10 cld_mh - cld_B/T)/cld_p_coeff - log10 P_bar)
+!      'constant' : q_t = 1, e = cld_cond_flag (v1.8)
+!      'excess'   : q_t = 1, e = max(1 - r_sat, 0)
+!      'cold_trap': q_t(n) = 1; from level k+1 to k (dz = ln(p(k+1)/p(k))) in two
+!                   half-steps, first toward r = r_sat(k+1), then toward r = r_sat(k):
+!                   if q_t > r, q_t <- r + (q_t - r) exp(-cld_f_sed dz/2);
+!                   e = max(q_t - r_sat, 0)
+!    The cloud base for 2) is the deepest cell with e > 0 (= the deepest T < Tcond
+!    cell for 'constant' and 'excess').
 real, intent(in), dimension(:,:,:) :: p_half, t
 type(time_type), intent(in)        :: Time_diag
 
 integer :: i, j, k, n, kbase, ktop
-real    :: log_mh, p_lim
+real    :: log_mh, p_lim, s, decay
 real, dimension(size(t,1), size(t,2))            :: p_bar, denom
-real, dimension(size(t,1), size(t,2), size(t,3)) :: p_mid
+real, dimension(size(t,1), size(t,2), size(t,3)) :: p_mid, r_sat
 logical :: used
 
 n      = size(t,3)
@@ -1493,10 +1565,43 @@ do k = 1, n
   elsewhere
     cld_cond_flag(:,:,k) = 0.0
   endwhere
+  if (cld_vap /= CLD_VAP_CONSTANT) then
+    r_sat(:,:,k) = 10.0**min(max((cld_A - cld_mh_coeff*log_mh - cld_B/t(:,:,k))/cld_p_coeff &
+                                 - log10(p_bar), -cld_log10_rsat_max), cld_log10_rsat_max)
+  endif
 end do
 
+! ---- v1.9: vapour supply and condensing fraction ----
+select case (cld_vap)
+case (CLD_VAP_EXCESS)
+  qt_frac_cld   = 1.0
+  cond_frac_cld = max(1.0 - r_sat, 0.0)
+case (CLD_VAP_COLD_TRAP)
+  do j = 1, size(t,2)
+    do i = 1, size(t,1)
+      s = 1.0                                   ! q_t entering the bottom layer
+      do k = n, 1, -1
+        if (k < n) then                         ! carry q_t up from level k+1: settling
+          decay = exp(-0.5 * cld_f_sed * log(p_mid(i,j,k+1)/p_mid(i,j,k)))
+          if (s > r_sat(i,j,k+1)) s = r_sat(i,j,k+1) + (s - r_sat(i,j,k+1)) * decay
+          if (s > r_sat(i,j,k))   s = r_sat(i,j,k)   + (s - r_sat(i,j,k))   * decay
+        endif
+        qt_frac_cld(i,j,k)   = s
+        cond_frac_cld(i,j,k) = max(s - r_sat(i,j,k), 0.0)
+      end do
+    end do
+  end do
+case default
+  qt_frac_cld   = 1.0
+  cond_frac_cld = cld_cond_flag
+end select
+
 ! ---- 2) vertical extent ----
-cld_flag    = cld_cond_flag
+where (cond_frac_cld > 0.0)
+  cld_flag = 1.0
+elsewhere
+  cld_flag = 0.0
+endwhere
 p_cbase_cld = 0.0
 p_ctop_cld  = 0.0
 
@@ -1504,7 +1609,7 @@ do j = 1, size(t,2)
   do i = 1, size(t,1)
     kbase = 0
     do k = n, 1, -1
-      if (cld_cond_flag(i,j,k) > 0.5) then
+      if (cld_flag(i,j,k) > 0.5) then
         kbase = k
         exit
       endif
@@ -1540,6 +1645,8 @@ if (id_cld_cond_flag > 0) used = send_data(id_cld_cond_flag, cld_cond_flag, Time
 if (id_cld_flag      > 0) used = send_data(id_cld_flag,      cld_flag,      Time_diag)
 if (id_p_cbase_cld   > 0) used = send_data(id_p_cbase_cld,   p_cbase_cld,   Time_diag)
 if (id_p_ctop_cld    > 0) used = send_data(id_p_ctop_cld,    p_ctop_cld,    Time_diag)
+if (id_qt_frac_cld   > 0) used = send_data(id_qt_frac_cld,   qt_frac_cld,   Time_diag)
+if (id_cond_frac_cld > 0) used = send_data(id_cond_frac_cld, cond_frac_cld, Time_diag)
 
 end subroutine cld_condensation
 
@@ -1551,6 +1658,8 @@ subroutine cld_opacity(p_half, Time_diag)
 !   m_g = (dP/g) x_gas (mu_gas/mu_atm),   tau = 3 m_g Q f_cond / (4 r rho)
 ! with Q = cld_Q_lw_eff (tau_lw_cld) or cld_Q_sw_eff (tau_sw_cld); mu_atm = R*/rdgas.
 ! A band whose opacity flag is off keeps tau = 0.
+! v1.9: x_gas is scaled by the condensing fraction e (cond_frac_cld; e = 1 in cloudy
+! cells for 'constant', so v1.8 is reproduced exactly).
 real, intent(in), dimension(:,:,:) :: p_half
 type(time_type), intent(in)        :: Time_diag
 
@@ -1566,7 +1675,7 @@ geom_fac = 3.0 * cld_f_cond / (4.0 * cld_r_part * cld_rho_part)   ! m^2/kg per u
 do k = 1, n
   delta_p = p_half(:,:,k+1) - p_half(:,:,k)
   where (cld_flag(:,:,k) > 0.5)
-    mgas_cld(:,:,k) = (delta_p/grav) * cld_x_gas * (cld_mu_gas/mu_atm)
+    mgas_cld(:,:,k) = (delta_p/grav) * cld_x_gas * cond_frac_cld(:,:,k) * (cld_mu_gas/mu_atm)
   elsewhere
     mgas_cld(:,:,k) = 0.0
   endwhere
