@@ -28,6 +28,17 @@ Runs (saved under TOI_561b/scatter_h2o_3d_SiO2/), cap in hPa:
 Expectation: the nightside cooling and the higher day/night ratio shrink as the cap deepens;
 the albedo changes little until the cap reaches the dayside cloud tops.
 
+Cloud-mass sweep (added Dec 9): at fixed cloud top, vary the condensed fraction cld_f_cond
+(base 0.01) with uniform mixing (cld_vapour 'constant', cld_x_gas = 1e-3). The cloud optical
+depth is tau = 3 Q f_cond m_g / (4 r rho) with m_g proportional to cld_x_gas, so this sweep also
+stands for the gas abundance, particle size and density (tau ~ f_cond x_gas / (r rho)) at the
+same optics. Two cloud tops test whether the response to cloud mass depends on vertical extent:
+  1 hPa  (1 mbar, the module default; ~uncapped: kept 92-96% of the cloud effect)
+  10 hPa (kept 52-62%; near the cloud top of the f_sed = 1 column cold trap)
+  h2o_1bar_cld_rr_pt1_f{1e-3,3e-3,3e-2,1e-1}    cap 1 hPa,  f_cond 0.001, 0.003, 0.03, 0.1
+  h2o_1bar_cld_rr_pt10_f{1e-3,3e-3,3e-2,1e-1}   cap 10 hPa, f_cond 0.001, 0.003, 0.03, 0.1
+The f_cond = 0.01 points are h2o_1bar_cld_rr_pt1 and h2o_1bar_cld_rr_pt10. Same protocol.
+
 Protocol: every run restarts from h2o_1bar_AD res0091 (clear, spun up; scatter_h2o_3d/), the same
 start as h2o_1bar_cld_rr_AD, and runs N_SEG = 15 segments (42 days). In h2o_1bar_cld_rr_AD the
 TOA observables were steady from segment 1 (albedo 0.081-0.086 over 60 segments) and the heat
@@ -38,7 +49,8 @@ Usage
   python H2O_cloud_ptop_3d.py --dry-run               # caps, namelist differences, start point
   python H2O_cloud_ptop_3d.py h2o_1bar_cld_rr_pt10    # one run, N_SEG segments (resumes)
   python H2O_cloud_ptop_3d.py --segments 5 ...        # stop after 5 segments
-  sbatch run_h2o_cloud_ptop_3d.sh                     # all six as a SLURM array
+  sbatch run_h2o_cloud_ptop_3d.sh                     # the six cap runs as a SLURM array
+  sbatch run_h2o_cloud_fcond_3d.sh                    # the eight f_cond runs
 Checks: Check_cloud_3d.py h2o_1bar_cld_rr_pt10 h2o_1bar_cld_rr_none h2o_1bar_AD_sp2 --nseg 10
 Only the compile is serialised (the grey-codebase lock of H2O_scatter_3d_solvers.py). Do not
 change or pull the code while runs are going.
@@ -72,6 +84,12 @@ RUNS = {
     'h2o_1bar_cld_rr_pt100': 1.0e4,
     'h2o_1bar_cld_rr_pt300': 3.0e4,
 }
+# cloud-mass sweep: name -> cld_f_cond, at the cap of the base name (base f_cond = 0.01)
+F_COND = {}
+for _cap_run in ('h2o_1bar_cld_rr_pt1', 'h2o_1bar_cld_rr_pt10'):
+    for _tag, _f in (('1e-3', 1e-3), ('3e-3', 3e-3), ('3e-2', 3e-2), ('1e-1', 1e-1)):
+        RUNS[f'{_cap_run}_f{_tag}'] = RUNS[_cap_run]
+        F_COND[f'{_cap_run}_f{_tag}'] = _f
 
 
 def exp_name(name):
@@ -88,6 +106,8 @@ def build(name):
     else:
         sr['cld_extent'] = 'thick'
         sr['cld_thick_ptop'] = float(cap)
+    if name in F_COND:
+        sr['cld_f_cond'] = float(F_COND[name])
     return rad_mod, nml
 
 
@@ -126,10 +146,11 @@ def levels_removed(cap, ps_bar=1, nlev=40):
 def describe(name):
     cap = RUNS[name]
     if cap is None:
-        return f'  {name:24s} no cap (cld_extent none)'
+        return f'  {name:30s} no cap (cld_extent none), f_cond {C.CLOUD["cld_f_cond"]:g}'
     n, p = levels_removed(cap)
     lev = f'{n} levels cloud-free (to {p/100:.3g} hPa)' if n else 'no level above the cap'
-    return f'  {name:24s} cap {cap/100:6.3g} hPa: {lev}'
+    f = F_COND.get(name, C.CLOUD['cld_f_cond'])
+    return f'  {name:30s} cap {cap/100:6.3g} hPa, f_cond {f:g}: {lev}'
 
 
 def run(name, nseg):

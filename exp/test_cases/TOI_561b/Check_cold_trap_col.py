@@ -2,7 +2,8 @@
 Checks for Scatter_cold_trap_col.py (two_stream_scatter_rad v1.9 cld_vapour options).
 
 A. Exact / near-exact tests on the instantaneous output (atmos_inst, every record):
-  A1  'constant' runs: cld_cond_frac = cld_flag (0 or 1) and cld_qt_frac = 1
+  A1  'constant' runs: cld_cond_frac in {0, 1}, cld_qt_frac = 1, and cld_flag = cld_cond_frac
+      (below cld_thick_ptop in the capped runs: e is set before the cld_extent rule)
   A2  'excess' runs: cld_qt_frac = 1, 0 <= e <= 1
   A3  'cold_trap' runs: q_t = 1 in the bottom layer, q_t non-increasing upward, 0 <= e <= q_t
   A4  cld_flag = (e > 0), and cld_flag = 0 above cld_thick_ptop in the capped runs
@@ -68,8 +69,11 @@ def exact(name, run, L):
     pm = 0.5 * (ph[:, 1:] + ph[:, :-1])
     dp = np.diff(ph, axis=1)
     if vap == 'constant':
-        report('A1', name, np.all(e == fl) and np.all(qt == 1.0) and np.all((e == 0) | (e == 1)),
-               f'e = cld_flag in 0/1, q_t = 1 ({e.shape[0]} records)')
+        # e is the condensing fraction before the cld_extent rule; cld_flag is after it
+        same = np.all(e == fl) if ext == 'none' else np.all(fl == e * (pm >= E.CAP_PA))
+        report('A1', name, same and np.all(qt == 1.0) and np.all((e == 0) | (e == 1)),
+               'e in 0/1, q_t = 1, cld_flag = e' + (' below the cap' if ext == 'thick' else '')
+               + f' ({e.shape[0]} records)')
     elif vap == 'excess':
         report('A2', name, np.all(qt == 1.0) and e.min() >= 0 and e.max() <= 1,
                f'q_t = 1, e in [{e.min():.3g}, {e.max():.3g}]')
