@@ -39,6 +39,20 @@ same optics. Two cloud tops test whether the response to cloud mass depends on v
   h2o_1bar_cld_rr_pt10_f{1e-3,3e-3,3e-2,1e-1}   cap 10 hPa, f_cond 0.001, 0.003, 0.03, 0.1
 The f_cond = 0.01 points are h2o_1bar_cld_rr_pt1 and h2o_1bar_cld_rr_pt10. Same protocol.
 
+Cold-trap runs (v1.9, added Dec 9): cld_vapour = 'cold_trap' with no cap (cld_extent 'none'): the
+total condensible enters the bottom layer at cld_x_gas and is carried up while the condensate
+settles at rate cld_f_sed (Ackerman & Marley 2001), so the cloud top and the vertical profile of
+cloud mass come out of the temperature field rather than a cap. This is the no-transport limit
+(no horizontal vapour transport); the 'constant' runs above are the unlimited-supply limit.
+Because f_sed and f_cond trade off in the thermal observables and no single cloud optical depth
+predicts them (cap and f_cond sweeps), it is run at two cloud masses:
+  h2o_1bar_cld_rr_ct_fs{03,1,3}_f1e-2   f_sed 0.3, 1, 3 at f_cond 0.01 (compare: _none, _pt*)
+  h2o_1bar_cld_rr_ct_fs{03,1,3}_f1e-1   f_sed 0.3, 1, 3 at f_cond 0.1  (compare: _pt1_f1e-1, _pt10_f1e-1)
+In the column (Scatter_cold_trap_col.py, day column) f_sed 0.3 / 1 / 3 put the cloud top at
+2.6 / 23 / 310 hPa and removed the cloud above 10 hPa for f_sed >= 1, so expect f_sed = 1 to sit
+between the 10 and 30 hPa caps and f_sed = 3 near the 300 hPa cap at the same f_cond. The cold-trap
+runs also write cld_qt_frac and cld_cond_frac to atmos_10period. Same protocol.
+
 Protocol: every run restarts from h2o_1bar_AD res0091 (clear, spun up; scatter_h2o_3d/), the same
 start as h2o_1bar_cld_rr_AD, and runs N_SEG = 15 segments (42 days). In h2o_1bar_cld_rr_AD the
 TOA observables were steady from segment 1 (albedo 0.081-0.086 over 60 segments) and the heat
@@ -51,6 +65,7 @@ Usage
   python H2O_cloud_ptop_3d.py --segments 5 ...        # stop after 5 segments
   sbatch run_h2o_cloud_ptop_3d.sh                     # the six cap runs as a SLURM array
   sbatch run_h2o_cloud_fcond_3d.sh                    # the eight f_cond runs
+  sbatch run_h2o_cloud_ctrap_3d.sh                    # the six cold-trap runs
 Checks: Check_cloud_3d.py h2o_1bar_cld_rr_pt10 h2o_1bar_cld_rr_none h2o_1bar_AD_sp2 --nseg 10
 Only the compile is serialised (the grey-codebase lock of H2O_scatter_3d_solvers.py). Do not
 change or pull the code while runs are going.
@@ -90,6 +105,13 @@ for _cap_run in ('h2o_1bar_cld_rr_pt1', 'h2o_1bar_cld_rr_pt10'):
     for _tag, _f in (('1e-3', 1e-3), ('3e-3', 3e-3), ('3e-2', 3e-2), ('1e-1', 1e-1)):
         RUNS[f'{_cap_run}_f{_tag}'] = RUNS[_cap_run]
         F_COND[f'{_cap_run}_f{_tag}'] = _f
+# cold-trap runs: name -> (cld_f_sed, cld_f_cond), no cap
+COLD_TRAP = {}
+for _ftag, _f in (('1e-2', 1e-2), ('1e-1', 1e-1)):
+    for _stag, _fs in (('03', 0.3), ('1', 1.0), ('3', 3.0)):
+        COLD_TRAP[f'h2o_1bar_cld_rr_ct_fs{_stag}_f{_ftag}'] = (_fs, _f)
+        RUNS[f'h2o_1bar_cld_rr_ct_fs{_stag}_f{_ftag}'] = None
+CT_DIAG = ['cld_qt_frac', 'cld_cond_frac']
 
 
 def exp_name(name):
@@ -108,6 +130,9 @@ def build(name):
         sr['cld_thick_ptop'] = float(cap)
     if name in F_COND:
         sr['cld_f_cond'] = float(F_COND[name])
+    if name in COLD_TRAP:
+        sr['cld_vapour'] = 'cold_trap'
+        sr['cld_f_sed'], sr['cld_f_cond'] = (float(v) for v in COLD_TRAP[name])
     return rad_mod, nml
 
 
@@ -145,6 +170,9 @@ def levels_removed(cap, ps_bar=1, nlev=40):
 
 def describe(name):
     cap = RUNS[name]
+    if name in COLD_TRAP:
+        fs, f = COLD_TRAP[name]
+        return f'  {name:30s} cold trap, f_sed {fs:g}, f_cond {f:g}, no cap'
     if cap is None:
         return f'  {name:30s} no cap (cld_extent none), f_cond {C.CLOUD["cld_f_cond"]:g}'
     n, p = levels_removed(cap)
@@ -159,6 +187,9 @@ def run(name, nseg):
     exp = Experiment(exp_name(name), codebase=S.CB)
     exp.clear_rundir()
     exp.diag_table = C.make_diag(rad_mod)
+    if name in COLD_TRAP:
+        for f in CT_DIAG:
+            exp.diag_table.add_field(rad_mod, f, time_avg=True, files=['atmos_10period'])
     exp.namelist = Namelist(nml)
     first = done_segments(name) + 1
     if first == 1:
