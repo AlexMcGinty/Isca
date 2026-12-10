@@ -7,7 +7,7 @@
 # Submit the spin-up, then the sweep with a dependency on it:
 #   jid=$(sbatch --parsable --array=0 run_h2o_cloud_sio2_3d.sh)
 #   sbatch --array=1-5 --dependency=afterok:${jid} run_h2o_cloud_sio2_3d.sh
-# VapoRock table: set SIO2_TABLE (default TOI_561b_sio2/tables/sio2_vaporock.txt), e.g.
+# VapoRock table: set SIO2_TABLE (default TOI_561b/tables/sio2_vaporock.txt), e.g.
 #   sbatch --export=ALL,SIO2_TABLE=/path/to/sio2_vaporock.txt ...
 # Resubmitting resumes each run from its last complete segment. Only the compile is serialised.
 # Then: python Check_cloud_3d.py h2o_1bar_cld_rr_sio2_f1e-2 h2o_1bar_cld_rr_pt1 h2o_1bar_AD_sp2

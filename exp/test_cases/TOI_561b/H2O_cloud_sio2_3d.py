@@ -29,7 +29,7 @@ Usage
   python H2O_cloud_sio2_3d.py h2o_1bar_sio2_spin              # stage 1
   python H2O_cloud_sio2_3d.py h2o_1bar_cld_rr_sio2_f1e-2      # one stage-2 run
   sbatch run_h2o_cloud_sio2_3d.sh                             # see that script for the two stages
-  --table PATH  VapoRock table (default: TOI_561b_sio2/tables/sio2_vaporock.txt)
+  --table PATH  VapoRock table (default: tables/sio2_vaporock.txt next to this script)
 Checks: Check_cloud_3d.py h2o_1bar_cld_rr_sio2_f1e-2 h2o_1bar_cld_rr_pt1 h2o_1bar_AD_sp2
 Needs two_stream_scatter_rad v1.10 and the sio2_cloud_vapour switch in idealized_moist_phys
 (the code is recompiled by the script; do not run while another batch uses the build).
@@ -58,7 +58,7 @@ F_VALUES = {'1e-3': 1e-3, '3e-3': 3e-3, '1e-2': 1e-2, '3e-2': 3e-2, '1e-1': 1e-1
 RUNS = {SPIN: None, **{f'h2o_1bar_cld_rr_sio2_f{t}': f for t, f in F_VALUES.items()}}
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-TABLE_DEFAULT = os.path.join(HERE, '..', 'TOI_561b_sio2', 'tables', 'sio2_vaporock.txt')
+TABLE_DEFAULT = os.path.join(HERE, 'tables', 'sio2_vaporock.txt')
 SIO2_NML = {                           # as TOI_561b_sio2_tracer_test.py
     'tracer_name': 'sio2',
     'table_file': 'INPUT/sio2_table.txt',
