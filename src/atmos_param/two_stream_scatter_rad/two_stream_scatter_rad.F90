@@ -134,6 +134,19 @@
 !!      Tcond e = (p/p_bottom)**cld_f_sed. No horizontal transport:  !!
 !!      the no-transport limit ('constant' = unlimited supply).      !!
 !!    Diagnostics cld_qt_frac (q_t) and cld_cond_frac (e).           !!
+!!  - v1.10: cld_vapour = 'tracer': the condensible vapour is the    !!
+!!    advected rock-vapour tracer (sio2_tracer_mod, mole fraction),  !!
+!!    passed in as the optional argument x_cld. q_t = x_cld /        !!
+!!    cld_x_gas and e = max(q_t - r_sat, 0) in every cell (local     !!
+!!    excess, no settling), so the cloud mass is f_cond times the    !!
+!!    supersaturated vapour, (dp/g) max(x_cld - x_sat, 0) mu_g/mu.   !!
+!!    The saturation mole fraction is x_sat = cld_x_gas P*(T)/P:     !!
+!!    cld_x_gas is the vapour abundance for which the condensation   !!
+!!    curve (cld_A, cld_B, cld_mh) applies, so a tracer above        !!
+!!    cld_x_gas condenses at a higher temperature than cld_tcond.    !!
+!!    e can exceed 1. The tracer is passive here (condensation does  !!
+!!    not remove vapour). cld_mu_gas stays the condensate's (one     !!
+!!    condensate formula unit per tracer molecule).                  !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -301,7 +314,7 @@ integer :: cld_ext = CLD_EXT_NONE
 
 ! v1.9: vapour supply ('constant' | 'excess' | 'cold_trap'; see the header)
 character(len=16) :: cld_vapour = 'constant'
-integer, parameter :: CLD_VAP_CONSTANT = 0, CLD_VAP_EXCESS = 1, CLD_VAP_COLD_TRAP = 2
+integer, parameter :: CLD_VAP_CONSTANT = 0, CLD_VAP_EXCESS = 1, CLD_VAP_COLD_TRAP = 2, CLD_VAP_TRACER = 3
 integer :: cld_vap = CLD_VAP_CONSTANT
 real    :: cld_f_sed = 1.0                     ! 'cold_trap': sedimentation efficiency (A&M 2001)
 real, parameter :: cld_log10_rsat_max = 30.0   ! clamp on log10(r_sat) (avoids overflow)
@@ -547,9 +560,13 @@ case ('EXCESS')
   cld_vap = CLD_VAP_EXCESS
 case ('COLD_TRAP')
   cld_vap = CLD_VAP_COLD_TRAP
+case ('TRACER')
+  cld_vap = CLD_VAP_TRACER
 case default
-  call error_mesg('two_stream_scatter_rad','cld_vapour must be "constant", "excess" or "cold_trap".', FATAL)
+  call error_mesg('two_stream_scatter_rad','cld_vapour must be "constant", "excess", "cold_trap" or "tracer".', FATAL)
 end select
+if (cld_vap == CLD_VAP_TRACER .and. cld_x_gas <= 0.0) &
+  call error_mesg('two_stream_scatter_rad','cld_vapour = "tracer" requires cld_x_gas > 0 (it sets x_sat).', FATAL)
 if (cld_vap /= CLD_VAP_CONSTANT .and. .not. do_cld_condensation) &
   call error_mesg('two_stream_scatter_rad','cld_vapour /= "constant" requires do_cld_condensation = .true.', FATAL)
 if (cld_vap /= CLD_VAP_CONSTANT .and. cld_p_coeff <= 0.0) &
@@ -827,7 +844,7 @@ end subroutine two_stream_scatter_rad_init
 
 subroutine two_stream_scatter_rad (is, js, ie, je, Time_diag, lat, lon, &
                                    p_half, p_full, &
-                                   t_surf, t, tdt, net_surf_sw_down, surf_lw_down, albedo, q)
+                                   t_surf, t, tdt, net_surf_sw_down, surf_lw_down, albedo, q, x_cld)
 
 
 integer, intent(in)                 :: is, js, ie, je
@@ -836,6 +853,7 @@ real, intent(in), dimension(:,:)    :: lat, lon, albedo
 real, intent(out), dimension(:,:)   :: net_surf_sw_down
 real, intent(out), dimension(:,:)   :: surf_lw_down
 real, intent(in), dimension(:,:,:)  :: t, q,  p_half, p_full
+real, intent(in), dimension(:,:,:), optional :: x_cld   ! v1.10: condensible vapour mole fraction (tracer)
 real, intent(in), dimension(:,:)    :: t_surf
 real, intent(inout), dimension(:,:,:) :: tdt
 integer :: i, j, k, n, dyofyr
@@ -971,7 +989,16 @@ end if
 
 ! =================================================================================
 ! v1.8 CONDENSATE CLOUDS: flags from the current T, then per-layer optical depths
-if (do_cld_condensation) call cld_condensation(p_half, t, Time_diag)
+if (cld_vap == CLD_VAP_TRACER .and. .not. present(x_cld)) &
+  call error_mesg('two_stream_scatter_rad', 'cld_vapour = "tracer" but no tracer passed: set '// &
+                  'do_sio2_tracer and sio2_cloud_vapour in idealized_moist_phys_nml.', FATAL)
+if (do_cld_condensation) then
+  if (present(x_cld)) then
+    call cld_condensation(p_half, t, Time_diag, x_cld)
+  else
+    call cld_condensation(p_half, t, Time_diag)
+  endif
+endif
 if (do_cld_lw_opacity .or. do_cld_sw_opacity) call cld_opacity(p_half, Time_diag)
 
 
@@ -1517,7 +1544,7 @@ end subroutine layer_g
 
 ! ==================================================================================
 
-subroutine cld_condensation(p_half, t, Time_diag)
+subroutine cld_condensation(p_half, t, Time_diag, x_cld)
 ! v1.8 (port of two_stream_gray_rad): condensation temperature and cloud flags.
 ! 1) Tcond = cld_B / (cld_A - cld_p_coeff*log10(P_bar) - cld_mh_coeff*log10(cld_mh)),
 !    cld_cond_flag = 1 where T < Tcond. P is the mean of the bounding half levels
@@ -1536,10 +1563,12 @@ subroutine cld_condensation(p_half, t, Time_diag)
 !                   half-steps, first toward r = r_sat(k+1), then toward r = r_sat(k):
 !                   if q_t > r, q_t <- r + (q_t - r) exp(-cld_f_sed dz/2);
 !                   e = max(q_t - r_sat, 0)
+!      'tracer'   : q_t = x_cld / cld_x_gas (advected tracer), e = max(q_t - r_sat, 0)
 !    The cloud base for 2) is the deepest cell with e > 0 (= the deepest T < Tcond
 !    cell for 'constant' and 'excess').
 real, intent(in), dimension(:,:,:) :: p_half, t
 type(time_type), intent(in)        :: Time_diag
+real, intent(in), dimension(:,:,:), optional :: x_cld   ! 'tracer': vapour mole fraction
 
 integer :: i, j, k, n, kbase, ktop
 real    :: log_mh, p_lim, s, decay
@@ -1591,6 +1620,9 @@ case (CLD_VAP_COLD_TRAP)
       end do
     end do
   end do
+case (CLD_VAP_TRACER)
+  qt_frac_cld   = max(x_cld, 0.0) / cld_x_gas
+  cond_frac_cld = max(qt_frac_cld - r_sat, 0.0)
 case default
   qt_frac_cld   = 1.0
   cond_frac_cld = cld_cond_flag

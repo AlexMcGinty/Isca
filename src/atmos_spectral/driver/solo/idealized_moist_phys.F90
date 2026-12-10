@@ -167,10 +167,12 @@ real :: raw_bucket = 0.53       ! default raw coefficient for bucket depth LJJ
 real :: alpha = 1.0 
 
 logical :: do_sio2_tracer = .false. ! rock-vapour tracer with T_s lookup-table bottom BC (sio2_tracer_nml)
+logical :: sio2_cloud_vapour = .false. ! pass the rock-vapour tracer to two_stream_scatter_rad as the
+                                      ! condensible vapour (needs cld_vapour = 'tracer' there)
 integer :: nsio2 = 0                ! its tracer index
 
 namelist / idealized_moist_phys_nml / turb, lwet_convection, do_bm, do_ras, do_dryadj, roughness_heat,  &
-                                      do_sio2_tracer,                                &
+                                      do_sio2_tracer, sio2_cloud_vapour,             &
                                       do_cloud_simple, do_cloud_spookie,             &
                                       two_stream_gray, two_stream_scatter, do_rrtm_radiation, do_damping,&
                                       mixed_layer_bc, do_simple,                     &
@@ -666,6 +668,8 @@ end where
 endif
 
 ! lava-planet rock-vapour tracer (sio2_tracer_nml)
+if(sio2_cloud_vapour .and. .not. (do_sio2_tracer .and. two_stream_scatter)) &
+  call error_mesg('idealized_moist_phys','sio2_cloud_vapour needs do_sio2_tracer and two_stream_scatter', FATAL)
 if(do_sio2_tracer) then
   call sio2_tracer_init(get_axis_id(), Time, nsio2)
   if(.not. mixed_layer_bc) call error_mesg('idealized_moist_phys', &
@@ -1272,6 +1276,22 @@ end if
 ! start of the step (mixed_layer updates it later), and net_surf_sw_down /
 ! surf_lw_down are first used by mixed_layer below.
 if(two_stream_scatter) then
+  if(sio2_cloud_vapour) then
+   ! rock-vapour tracer as the cloud's condensible vapour (cld_vapour = 'tracer')
+   call two_stream_scatter_rad(is, js, ie, je, Time, &
+                     rad_lat(:,:),           &
+                     rad_lon(:,:),           &
+                     p_half(:,:,:,current),  &
+                     p_full(:,:,:,current),  &
+                     t_surf(:,:),            &
+                     tg(:,:,:,previous),     &
+                     dt_tg(:,:,:),           &
+                     net_surf_sw_down(:,:),  &
+                     surf_lw_down(:,:),      &
+                     albedo,                 &
+                     grid_tracers(:,:,:,previous,nsphum), &
+                     x_cld=grid_tracers(:,:,:,previous,nsio2))
+  else
    call two_stream_scatter_rad(is, js, ie, je, Time, &
                      rad_lat(:,:),           &
                      rad_lon(:,:),           &
@@ -1284,6 +1304,7 @@ if(two_stream_scatter) then
                      surf_lw_down(:,:),      &
                      albedo,                 &
                      grid_tracers(:,:,:,previous,nsphum))
+  endif
 end if
 
 #ifdef RRTM_NO_COMPILE

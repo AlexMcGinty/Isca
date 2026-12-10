@@ -18,6 +18,10 @@
 !      pure vapour trap) q_t above the cold layer -> r_sat(cold layer) and the upper cloud
 !      is limited by it; 'constant' has e = 1 there
 !   C10 'cold_trap' with cld_extent = 'thick': cells above cld_thick_ptop stay clear
+!   C11 v1.10 'tracer': x_cld = cld_x_gas everywhere is identical to 'excess'
+!   C12 'tracer': x_cld = 0 gives no cloud
+!   C13 'tracer': x_cld = 3 cld_x_gas: q_t = 3, e = max(3 - r_sat, 0), so cells up to
+!       ~50 K warmer than cld_tcond condense (cld_cond_flag stays the reference T < Tcond)
 program test_cold_trap
 use two_stream_scatter_rad_mod
 use diag_manager_mod, only: get_diag
@@ -28,7 +32,7 @@ integer, parameter :: n = 40
 real, parameter :: A = 13.43, B = 28665.0, mh = 100.0, xg = 1.0e-3
 real :: ph(n+1), pm(n), tc(n), t(n)
 real, allocatable :: e(:), s(:), tau(:), flag(:), e1(:), s1(:), tau1(:), flag1(:), rs(:)
-real :: sx(n), ex(n), fs
+real :: sx(n), ex(n), fs, xc(n)
 integer :: k, nfail, kc
 character(len=40) :: tag
 
@@ -146,6 +150,26 @@ call check('C10 cold trap + thick (cap 10 hPa): no cloud above the cap', &
            all(flag(1:n) == 0.0 .or. pm >= 1.0e3))
 call check('C10 cold trap + thick: tau = 0 above the cap', all(tau == 0.0 .or. pm >= 1.0e3))
 
+! ---------------------------------------------------------------- C11-C13 (v1.10 tracer)
+t = tc - 150.0
+t(1:12) = tc(1:12) + 30.0                        ! upper layers just warmer than Tcond
+call run('excess', 'none', t, e1, s1, tau1, flag1)
+xc = xg
+call run('tracer', 'none', t, e, s, tau, flag, x=xc)
+call check('C11 tracer with x = cld_x_gas identical to excess', &
+           all(e == e1) .and. all(tau == tau1) .and. all(flag == flag1) .and. all(s == 1.0))
+xc = 0.0
+call run('tracer', 'none', t, e, s, tau, flag, x=xc)
+call check('C12 tracer with x = 0: no cloud', maxval(flag) == 0.0 .and. maxval(tau) == 0.0)
+xc = 3.0*xg
+call run('tracer', 'none', t, e, s, tau, flag, x=xc)
+rs = rsat(t)
+call check('C13 tracer with x = 3 x_gas: q_t = 3, e = max(3 - r_sat, 0)', &
+           all(abs(s - 3.0) < 1e-12) .and. maxval(abs(e - max(3.0 - rs, 0.0))) < 1e-12)
+call check('C13 tracer with x = 3 x_gas: cells 30 K above Tcond condense', all(flag(1:12) > 0.5))
+call check('C13 tracer: tau = e times the v1.8 per-cell value', &
+           maxval(abs(tau - e*tau_v18(merge(1.0, 0.0, e > 0.0)))) <= 1e-12*maxval(tau))
+
 print '(a,i0)', '=== cold-trap tests: failures = ', nfail
 if (nfail > 0) stop 1
 
@@ -196,10 +220,12 @@ subroutine check(name, ok)
   end if
 end subroutine
 
-subroutine run(vap, ext, tt, e_out, s_out, tau_out, flag_out, f_sed)
+subroutine run(vap, ext, tt, e_out, s_out, tau_out, flag_out, f_sed, x)
   character(len=*), intent(in) :: vap, ext
   real, intent(in) :: tt(:)
   real, intent(in), optional :: f_sed
+  real, intent(in), optional :: x(:)          ! 'tracer': vapour mole fraction per layer
+  real :: x3(1,1,n)
   real :: fsed
   real, allocatable, intent(out) :: e_out(:), s_out(:), tau_out(:), flag_out(:)
   integer :: u, axes(4), k
@@ -237,7 +263,13 @@ subroutine run(vap, ext, tt, e_out, s_out, tau_out, flag_out, f_sed)
   lat = 0.; lon = 0.; alb = 0.0; tdt = 0.; axes = (/1,2,3,4/); lonb = 0.; latb = 0.
 
   call two_stream_scatter_rad_init(1, 1, 1, 1, n, axes, Time, lonb, latb, 60.0)
-  call two_stream_scatter_rad(1, 1, 1, 1, Time, lat, lon, ph3, pf3, ts, t3, tdt, swsfc, lwdn, alb, q3)
+  if (present(x)) then
+    x3(1,1,:) = x
+    call two_stream_scatter_rad(1, 1, 1, 1, Time, lat, lon, ph3, pf3, ts, t3, tdt, swsfc, lwdn, alb, q3, &
+                                x_cld=x3)
+  else
+    call two_stream_scatter_rad(1, 1, 1, 1, Time, lat, lon, ph3, pf3, ts, t3, tdt, swsfc, lwdn, alb, q3)
+  end if
   call two_stream_scatter_rad_end
 
   f = get_diag('cld_cond_frac'); e_out = f(1,1,:)
