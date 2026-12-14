@@ -2,48 +2,48 @@
 Condensation curves for the GCM cloud scheme from FastChem equilibrium chemistry, for any
 background gas (e.g. a steam atmosphere over a magma ocean), fitted to the cloud_species.txt form.
 
-Method
-  1. Composition: an H2O background (or any background given with --background) plus a rock
-     vapour whose relative composition comes from VapoRock (--vapour-csv: one column of species,
-     one of partial pressures at the magma surface) or is typed in (--vapour "SiO=1e-3,O2=2e-4").
-     The vapour is put into an atmosphere of total pressure Ps (each value of --ps) at mole
-     fractions p_i/Ps, times each factor of --scale, so the fit covers a range of vapour amounts.
-     The oxygen in the vapour (O2, O, oxides) is kept: it sets the redox state, which is what
-     separates a steam atmosphere from H2-dominated gas. Scaling the vapour keeps its relative
-     composition (an approximation: VapoRock gives a different composition at another magma T).
-  2. FastChem with equilibrium condensation and ONE condensate allowed at a time (a filtered copy of
-     FastChem's condensate data file), on a pressure grid from --pmin to the largest Ps: Tcond(P)
-     is the highest temperature at which that condensate is present (bisection to --tol K). One
-     condensate at a time gives each species its own curve, as the GCM's one-species scheme needs.
-     --combined also runs all condensates together and reports which one appears first.
-  3. Fit, over all (P, x) points: 1/Tcond = a0 + a1 log10 P + a2 log10 x, with x the condensable
-     mole fraction: moles of condensate formula units the gas could form per mole of gas (for SiO2
-     the Si atoms per gas molecule, for MgSiO3 min(Mg, Si), for Mg2SiO4 min(Mg/2, Si)), counted
-     from the input composition. That fit is exactly the GCM form with the x term of the planned
-     v1.13 fix,
-         Tcond = cld_B / (cld_A - cld_p_coeff log10 P_bar - log10 x),   cld_mh_coeff = 0,
-     with cld_B = -1/a2, cld_A = a0 cld_B, cld_p_coeff = -a1 cld_B. The residuals are printed: if
-     they reach tens of K the form does not hold for this gas and a tabulated Tcond(P, x) is needed.
-     In the GCM, cld_x_gas must then be the same x (condensate formula units per gas molecule).
-     Condensates that need several gas molecules (MgSiO3: Mg + SiO + H2O) and whose gas speciation
-     shifts with P and T do not follow one curve of this form everywhere: --fit-pmin/--fit-pmax
-     limit the fit to the pressures the GCM covers, and the residuals outside are reported.
+Workflow
+  1. VapoRock (run offline) for a melt composition, fO2 and surface temperature Ts gives the
+     partial pressures of the rock-vapour species over the magma. Export them as a CSV (--vapour-csv:
+     a species column and a partial-pressure column in bar; '#' lines at the top, e.g.
+     '# Ts = 2500 K, fO2 = IW+2, BSE', are copied into the table notes). Only the RELATIVE
+     composition of the vapour is used, oxygen included: it carries the melt's redox state.
+  2. The rock-vapour fraction of the atmosphere, f_rv (--rv-fraction, a list), is set by the user:
+     the gas is f_rv x (rock vapour, relative composition from step 1) + (1 - f_rv) x (background
+     volatiles, --background "H2O=1" or e.g. "H2O=0.9,CO2=0.1").
+  3. FastChem with equilibrium condensation and ONE condensate allowed at a time (a filtered copy of
+     FastChem's condensate data file) on a pressure grid --pmin..--pmax: Tcond(P) is the highest
+     temperature at which that condensate is present (bisection to --tol K; points where FastChem
+     does not converge are never taken as the onset). One condensate at a time gives each species
+     its own curve, as the GCM's one-species scheme needs. --combined runs all of them together and
+     reports which forms first.
+  4. Fit over all (P, f_rv) points: 1/Tcond = a0 + a1 log10 P + a2 log10 x, with x the condensable
+     mole fraction: condensate formula units the gas could form per gas molecule (SiO2: Si atoms;
+     MgSiO3: min(Mg, Si); Mg2SiO4: min(Mg/2, Si)), counted from the input gas. That is exactly the
+     GCM form with the planned v1.13 log x term,
+         Tcond = cld_B / (cld_A - cld_p_coeff log10 P_bar - log10 x),   cld_mh = 1, cld_mh_coeff = 0,
+     with cld_B = -1/a2, cld_A = a0 cld_B, cld_p_coeff = -a1 cld_B; in the GCM cld_x_gas is this x.
+     Condensates built from several gas molecules (MgSiO3: Mg + SiO + H2O) whose gas speciation
+     shifts with P and T need not follow one such curve: --fit-pmin/--fit-pmax limit the fit to the
+     pressures the GCM covers, residuals inside and outside are printed, and a large residual
+     (> 20 K) is flagged (a tabulated Tcond(P, x) would then be needed).
+  The vapour's relative composition is held fixed while f_rv varies, so each fit belongs to one
+  (melt, fO2, Ts); run once per VapoRock case.
 
-Validation: --validate-solar runs FastChem's solar abundances (H2-dominated) and compares the
-MgSiO3 curve with Visscher et al. (2010), 1e4/Tcond = 6.26 - 0.35 log10 P - 0.70 [M/H]: the method
-should land within a few tens of K, the spread between FastChem's JANAF data and Visscher's.
+Validation: --validate-solar runs FastChem's solar abundances (H2-dominated) and compares MgSiO3
+with Visscher et al. (2010), 1e4/Tcond = 6.26 - 0.35 log10 P - 0.70 [M/H] (FastChem with JANAF
+data is 35-78 K hotter at 1e-4..10 bar: the spread between data sets).
 
-Outputs (in --outdir): Tcond_points_<label>.csv (every P, x, Tcond), fit_tcond_<label>.png, and the
-cloud_species.txt rows printed at the end (--append adds them to the table).
+Outputs (in --outdir): Tcond_points_<species>_<label>.csv (every P, f_rv, x, Tcond),
+fit_tcond_<species>_<label>.png, and cloud_species.txt rows printed at the end (--append adds them).
 
 Usage
   git clone --depth 1 https://github.com/NewStrangeWorlds/FastChem; pip install pyfastchem
   python fit_tcond_fastchem.py --fastchem FastChem/input --validate-solar
-  python fit_tcond_fastchem.py --fastchem FastChem/input --vapour-csv vaporock_2500K.csv \\
-      --ps 1 10 --scale 0.1 0.3 1 3 10 --cond SiO2 MgSiO3 Mg2SiO4 --label steam_2500K
-  python fit_tcond_fastchem.py --fastchem FastChem/input --vapour "SiO=1e-3,SiO2=1e-4,O2=3e-4,Mg=1e-5" ...
-The VapoRock CSV needs a header with a species column (species / name / gas) and a partial-pressure
-column (any header containing p_bar, bar or pressure; values in bar). Other columns are ignored.
+  python fit_tcond_fastchem.py --fastchem FastChem/input --vapour-csv vaporock_BSE_IW+2_2500K.csv \\
+      --background H2O=1 --rv-fraction 1e-4 1e-3 1e-2 --cond SiO2 MgSiO3 Mg2SiO4 --combined \\
+      --label steam_IW+2_2500K
+  python fit_tcond_fastchem.py --fastchem FastChem/input --vapour "SiO=0.6,O2=0.2,Mg=0.05,Na=0.15" ...
 """
 
 import argparse
@@ -81,8 +81,11 @@ def formula_atoms(sp):
 
 
 def read_vapour_csv(path):
+    """{species: partial pressure} and the '#' header lines (VapoRock case metadata)."""
     with open(path) as f:
-        rows = list(csv.reader(l for l in f if l.strip() and not l.lstrip().startswith('#')))
+        lines = f.read().splitlines()
+    meta = [l.lstrip('#').strip() for l in lines if l.lstrip().startswith('#') and l.lstrip('#').strip()]
+    rows = list(csv.reader(l for l in lines if l.strip() and not l.lstrip().startswith('#')))
     head = [h.strip().lower() for h in rows[0]]
     isp = next((i for i, h in enumerate(head) if h in ('species', 'name', 'gas', 'molecule')), None)
     ip = next((i for i, h in enumerate(head) if 'p_bar' in h or h in ('bar', 'p', 'pressure')
@@ -94,7 +97,14 @@ def read_vapour_csv(path):
         p = float(r[ip])
         if p > 0:
             vap[r[isp].strip()] = vap.get(r[isp].strip(), 0.) + p
-    return vap
+    return vap, meta
+
+
+def normalise(mix):
+    tot = sum(mix.values())
+    if not tot > 0:
+        sys.exit('empty composition')
+    return {k: v / tot for k, v in mix.items()}
 
 
 def parse_mix(text):
@@ -105,17 +115,15 @@ def parse_mix(text):
     return out
 
 
-def element_moles(background, vapour, ps, scale):
-    """Element moles per mole of input gas; vapour partial pressures (bar) at total pressure ps,
-    scaled; the background fills the rest (its relative composition from `background`)."""
-    xv = {s: p * scale / ps for s, p in vapour.items()}
-    xtot = sum(xv.values())
-    if xtot >= 1:
-        raise ValueError(f'vapour mole fraction {xtot:.3g} >= 1 at Ps = {ps} bar, scale {scale}')
-    btot = sum(background.values())
-    mix = {s: (1 - xtot) * f / btot for s, f in background.items()}
-    for s, x in xv.items():
-        mix[s] = mix.get(s, 0.) + x
+def element_moles(background, vapour, f_rv):
+    """Element moles per mole of input gas: f_rv of rock vapour, 1 - f_rv of background (both
+    relative compositions, normalised here)."""
+    if not 0 < f_rv < 1:
+        sys.exit(f'rock-vapour fraction {f_rv} must lie in (0, 1)')
+    bg, vp = normalise(background), normalise(vapour)
+    mix = {s: (1 - f_rv) * f for s, f in bg.items()}
+    for s, x in vp.items():
+        mix[s] = mix.get(s, 0.) + f_rv * x
     el = {}
     for s, x in mix.items():
         for e, n in formula_atoms(s).items():
@@ -286,6 +294,15 @@ def visscher_mgsio3(P, mh=1.):
 
 
 # ---------------------------------------------------------------------------- main
+def describe_gas(el, vapour):
+    """Element ratios of the input gas worth checking against the VapoRock case."""
+    # free oxygen: O beyond what H2O and CO2 would hold (positive = oxidised vapour)
+    o_free = el.get('O', 0.) - 0.5 * el.get('H', 0.) - 2. * el.get('C', 0.)
+    parts = [f'{e} {el[e]:.2e}' for e in ('Si', 'Mg', 'Fe', 'Na', 'Al', 'Ca') if el.get(e, 0) > 0]
+    return (f'free O (beyond H2O, CO2) {o_free:+.2e}, atoms per input gas molecule: '
+            + ', '.join(parts))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--fastchem', required=True, help="FastChem's input directory (holding logK/)")
@@ -293,16 +310,17 @@ def main():
     ap.add_argument('--cond-file', default='logK_condensates.dat')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--vapour-csv', help='VapoRock output: species and partial pressure [bar]')
-    g.add_argument('--vapour', help='vapour partial pressures [bar], "SiO=1e-3,O2=2e-4,..."')
+    g.add_argument('--vapour', help='rock-vapour relative composition, "SiO=0.6,O2=0.2,..."')
     g.add_argument('--validate-solar', action='store_true',
                    help="FastChem's solar abundances; compare MgSiO3 with Visscher et al. 2010")
-    ap.add_argument('--background', default='H2O=1', help='background gas, relative amounts')
-    ap.add_argument('--ps', type=float, nargs='+', default=[1., 10.], help='surface pressures [bar]')
-    ap.add_argument('--scale', type=float, nargs='+', default=[0.1, 0.3, 1., 3., 10.])
+    ap.add_argument('--background', default='H2O=1', help='background volatiles, relative amounts')
+    ap.add_argument('--rv-fraction', type=float, nargs='+', default=[1e-4, 3e-4, 1e-3, 3e-3, 1e-2],
+                    help='rock-vapour mole fraction(s) of the whole atmosphere')
     ap.add_argument('--cond', nargs='+', default=['SiO2', 'MgSiO3', 'Mg2SiO4'],
                     help='condensates: ' + ', '.join(CONDENSATES))
-    ap.add_argument('--pmin', type=float, default=1e-5, help='lowest pressure [bar]')
-    ap.add_argument('--np', type=int, default=13, help='pressure levels per Ps')
+    ap.add_argument('--pmin', type=float, default=1e-5, help='lowest pressure of the grid [bar]')
+    ap.add_argument('--pmax', type=float, default=10., help='highest pressure of the grid [bar]')
+    ap.add_argument('--np', type=int, default=16, help='pressure levels')
     ap.add_argument('--tmin', type=float, default=500.)
     ap.add_argument('--tmax', type=float, default=4500.)
     ap.add_argument('--tol', type=float, default=1.0, help='bisection tolerance [K]')
@@ -323,14 +341,26 @@ def main():
         return
     if not (a.vapour_csv or a.vapour):
         sys.exit('give --vapour-csv or --vapour (or --validate-solar)')
-    vapour = read_vapour_csv(a.vapour_csv) if a.vapour_csv else parse_mix(a.vapour)
+    if a.vapour_csv:
+        vapour, meta = read_vapour_csv(a.vapour_csv)
+        src = os.path.basename(a.vapour_csv) + (f' ({"; ".join(meta)})' if meta else '')
+    else:
+        vapour, meta, src = parse_mix(a.vapour), [], a.vapour
     background = parse_mix(a.background)
-    for s in list(vapour) + list(background):
-        formula_atoms(s)
-    print('vapour partial pressures [bar]: ' + ', '.join(f'{s} {p:.3g}' for s, p in vapour.items()))
-    print(f'background: {a.background}; Ps = {a.ps} bar; scale factors {a.scale}')
+    for sp in list(vapour) + list(background):
+        formula_atoms(sp)
+    vrel = normalise(vapour)
+    print('rock vapour (relative): ' + ', '.join(f'{k} {v:.3g}' for k, v in
+                                                  sorted(vrel.items(), key=lambda kv: -kv[1])))
+    for m in meta:
+        print(f'  VapoRock case: {m}')
+    print(f'background: {a.background}; rock-vapour fractions {a.rv_fraction}; '
+          f'P {a.pmin:g}-{a.pmax:g} bar, fit {a.fit_pmin:g}-{min(a.fit_pmax, a.pmax):g} bar')
+    for f_rv in (min(a.rv_fraction), max(a.rv_fraction)):
+        print(f'  f_rv {f_rv:g}: {describe_gas(element_moles(background, vapour, f_rv), vapour)}')
 
     rows = []
+    P = np.logspace(np.log10(a.pmin), np.log10(a.pmax), a.np)
     for lab in a.cond:
         if lab not in CONDENSATES:
             sys.exit(f'unknown condensate {lab}; choose from {list(CONDENSATES)}')
@@ -339,52 +369,48 @@ def main():
             sys.exit(f'{name} is not in {chem.cond_all}')
         tdata = tmax_of(chem.blocks[name])
         points, table = [], []
-        for ps in a.ps:
-            P = np.logspace(np.log10(a.pmin), np.log10(ps), a.np)
-            for sc in a.scale:
-                el = element_moles(background, vapour, ps, sc)
-                x = x_condensable(el, lab)
-                if not x > 0:
-                    print(f'  {lab}: no {lab} elements in the vapour, skipped')
-                    break
-                af = os.path.join(work, 'abund.dat')
-                write_abundances(af, el)
-                tc = tcond_curve(chem, af, name, P, a.tmin, a.tmax, a.tol)
-                for p, t in zip(P, tc):
-                    table.append((lab, ps, sc, p, x, t))
-                    if np.isfinite(t):
-                        points.append((p, x, t))
-                nbad = int(np.sum(~np.isfinite(tc)))
-                print(f'  {lab}: Ps {ps:g} bar, scale {sc:g}, x = {x:.3e}: Tcond {np.nanmin(tc):.0f}-'
-                      f'{np.nanmax(tc[np.isfinite(tc)]) if np.isfinite(tc).any() else np.nan:.0f} K'
-                      + (f'; {nbad} levels outside {a.tmin:g}-{a.tmax:g} K' if nbad else ''))
+        for f_rv in a.rv_fraction:
+            el = element_moles(background, vapour, f_rv)
+            x = x_condensable(el, lab)
+            if not x > 0:
+                print(f'  {lab}: the vapour has none of its elements, skipped')
+                break
+            af = os.path.join(work, 'abund.dat')
+            write_abundances(af, el)
+            tc = tcond_curve(chem, af, name, P, a.tmin, a.tmax, a.tol)
+            for p, t in zip(P, tc):
+                table.append((lab, f_rv, p, x, t))
+                if np.isfinite(t):
+                    points.append((p, x, t))
+            fin = np.isfinite(tc)
+            print(f'  {lab}: f_rv {f_rv:g}, x = {x:.3e}: Tcond ' +
+                  (f'{np.min(tc[fin]):.0f}-{np.max(tc[fin]):.0f} K' if fin.any() else 'none') +
+                  (f'; {int((~fin).sum())} levels outside {a.tmin:g}-{a.tmax:g} K' if (~fin).any() else ''))
         out = os.path.join(a.outdir, f'Tcond_points_{lab}_{a.label}.csv')
-        with open(out, 'w') as f:
-            f.write('condensate,Ps_bar,scale,P_bar,x,Tcond_K\n')
+        with open(out, 'w') as fh:
+            fh.write(f'# {src}; background {a.background}\n')
+            fh.write('condensate,f_rv,P_bar,x,Tcond_K\n')
             for r in table:
-                f.write(','.join(str(v) for v in r) + '\n')
-        if len(points) < 4:
-            print(f'  {lab}: too few points to fit')
-            continue
+                fh.write(','.join(str(v) for v in r) + '\n')
         fpts = [p for p in points if a.fit_pmin <= p[0] <= a.fit_pmax]
+        if len(fpts) < 4:
+            print(f'  {lab}: fewer than 4 points in the fitting range, no fit')
+            continue
         A, B, pc, res = fit(fpts)
         Pall, xall, Tall = (np.array(c) for c in zip(*points))
         res_all = B / (A - pc * np.log10(Pall) - np.log10(xall)) - Tall
         out_rng = (Pall < a.fit_pmin) | (Pall > a.fit_pmax)
-        Tp = np.array([t for _, _, t in points])
-        above = int(np.sum(Tp > tdata))
-        print(f'  {lab} fit: cld_A = {A:.4f}, cld_B = {B:.1f} K, cld_p_coeff = {pc:.4f}, x coefficient 1; '
-              f'residual rms {np.sqrt(np.mean(res**2)):.1f} K, max {np.max(np.abs(res)):.1f} K over {len(fpts)} points '
-              f'at {a.fit_pmin:g}-{a.fit_pmax:g} bar'
-              + (f' (outside that range: max {np.max(np.abs(res_all[out_rng])):.0f} K)' if out_rng.any() else '')
+        above = int(np.sum(Tall > tdata))
+        print(f'  {lab} fit: cld_A = {A:.4f}, cld_B = {B:.1f} K, cld_p_coeff = {pc:.4f}; residual rms '
+              f'{np.sqrt(np.mean(res**2)):.1f} K, max {np.max(np.abs(res)):.1f} K over {len(fpts)} points'
+              + (f' (outside the fit range: max {np.max(np.abs(res_all[out_rng])):.0f} K)' if out_rng.any() else '')
               + (f'; WARNING {above} points above the {tdata:g} K limit of the FastChem data (extrapolated)'
                  if above else ''))
         if np.max(np.abs(res)) > 20:
-            print(f'  {lab}: WARNING max residual > 20 K: the GCM form does not describe this gas well')
-        note = (f'FastChem equilibrium, background {a.background}, vapour '
-                f'{os.path.basename(a.vapour_csv) if a.vapour_csv else a.vapour}, x {min(p[1] for p in points):.1e}-'
-                f'{max(p[1] for p in points):.1e}, P {a.fit_pmin:g}-{min(a.fit_pmax, max(a.ps)):g} bar, '
-                f'max resid {np.max(np.abs(res)):.0f} K; cld_mh = 1')
+            print(f'  {lab}: WARNING max residual > 20 K: one curve of the GCM form does not describe this gas well')
+        note = (f'FastChem eq., vapour {src}, background {a.background}, f_rv {min(a.rv_fraction):g}-'
+                f'{max(a.rv_fraction):g}, x {min(xall):.1e}-{max(xall):.1e}, P {a.fit_pmin:g}-'
+                f'{min(a.fit_pmax, a.pmax):g} bar, max resid {np.max(np.abs(res)):.0f} K; cld_mh = 1')
         rows.append(f'{lab + "_" + a.label:<12s}  {A:<8.4f} {B:<8.1f} {pc:<8.4f} {0:<9g} {rho:<9g} {mu:<8g} {note}')
         plot(points, (A, B, pc), lab, a, tdata)
     if getattr(chem, 'nbad', 0):
@@ -394,43 +420,42 @@ def main():
     if a.combined:
         combined(chem, a, background, vapour)
     if rows:
-        print('\ncloud_species.txt rows (cld_mh_coeff = 0: set cld_mh = 1; cld_x_gas = x as defined above):')
+        print('\ncloud_species.txt rows (set cld_mh = 1 and cld_x_gas = x, the condensable mole fraction):')
         print('\n'.join(rows))
         if a.append:
-            with open(a.append, 'a') as f:
-                f.write('\n'.join(rows) + '\n')
+            with open(a.append, 'a') as fh:
+                fh.write('\n'.join(rows) + '\n')
             print(f'appended to {a.append}')
     print('NOTE: the GCM uses the x term only after the v1.13 fix (log10 cld_x_gas in Tcond); '
           'with the current code these rows give the wrong Tcond.')
 
 
 def combined(chem, a, background, vapour):
-    """All listed condensates together: which forms first (highest T) at each P, Ps, scale 1."""
+    """All listed condensates together: which forms first (highest T) at each P, middle f_rv."""
     names = [CONDENSATES[c][0] for c in a.cond]
     cfile = chem.cond_file_for(names)
-    print('\ncombined run (all condensates allowed, scale 1): first condensate per pressure')
-    for ps in a.ps:
-        el = element_moles(background, vapour, ps, 1.)
-        af = os.path.join(work_dir(chem), 'abund_comb.dat')
-        write_abundances(af, el)
-        P = np.logspace(np.log10(a.pmin), np.log10(ps), 5)
-        Tg = np.arange(a.tmax, a.tmin - 1e-9, -10.)
-        TT, PP = np.meshgrid(Tg, P, indexing='ij')
-        fc, out = chem.run(af, cfile, TT.ravel(), PP.ravel())
-        dens = np.array(out.number_densities_cond).reshape(len(Tg), len(P), -1)
-        for k, p in enumerate(P):
-            first = None
-            for i in range(len(Tg)):
-                on = [fc.getCondSpeciesSymbol(j) for j in range(dens.shape[2]) if dens[i, k, j] > 0]
-                if on:
-                    first = (Tg[i], on)
-                    break
-            print(f'  Ps {ps:g} bar, P {p:.2e} bar: ' +
-                  (f'{", ".join(first[1])} first at ~{first[0]:.0f} K' if first else 'nothing condenses'))
-
-
-def work_dir(chem):
-    return chem.work
+    f_rv = sorted(a.rv_fraction)[len(a.rv_fraction) // 2]
+    print(f'\ncombined run (all of {", ".join(a.cond)} allowed, f_rv {f_rv:g}): first condensate per pressure')
+    el = element_moles(background, vapour, f_rv)
+    af = os.path.join(chem.work, 'abund_comb.dat')
+    write_abundances(af, el)
+    P = np.logspace(np.log10(a.pmin), np.log10(a.pmax), 6)
+    Tg = np.arange(a.tmax, a.tmin - 1e-9, -10.)
+    TT, PP = np.meshgrid(Tg, P, indexing='ij')
+    fc, out = chem.run(af, cfile, TT.ravel(), PP.ravel())
+    dens = np.array(out.number_densities_cond).reshape(len(Tg), len(P), -1)
+    conv = converged(out).reshape(len(Tg), len(P))
+    for k, p in enumerate(P):
+        first = None
+        for i in range(len(Tg)):
+            if not conv[i, k]:
+                continue
+            on = [fc.getCondSpeciesSymbol(j) for j in range(dens.shape[2]) if dens[i, k, j] > 0]
+            if on:
+                first = (Tg[i], on)
+                break
+        print(f'  P {p:.2e} bar: ' + (f'{", ".join(first[1])} first at ~{first[0]:.0f} K' if first
+                                       else 'nothing condenses'))
 
 
 def validate(chem, a, work):
