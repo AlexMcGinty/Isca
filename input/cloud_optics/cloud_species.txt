@@ -32,12 +32,38 @@ KCl         7.6106   11382    1        0         1990      74.5     Virga (no me
 # Mg2SiO4: min(Mg/2, Si)). With cld_mh_coeff = 1 the GCM's curve is exactly that form:
 #   SET cld_mh = cld_x_gas = x   (cld_x_gas is also the vapour amount of the cloud mass), and for the
 #   optics table cld_optics_species = 'SiO2' / 'MgSiO3' (two_stream_scatter_rad >= v1.12.1; no Mg2SiO4 optics yet)
-# CAVEATS: (1) the H2O is NOT redox-buffered to the melt: pure steam (log fO2 ~ -1.3 at 3000 K) is ~3 dex
-# more oxidising than IW-2, so these Tcond are UPPER LIMITS for an IW-2 magma (estimated ~200 K lower for
-# SiO2, ~400 K for MgSiO3 if the gas matched the melt's fO2). (2) MgSiO3 and Mg2SiO4 do not follow one
+# CAVEATS: (1) the H2O is NOT redox-buffered to the melt: "IWm2" names the melt that made the rock vapour,
+# but the pure-steam gas sits at log fO2 ~ -1.3 at 3000 K (~IW+1.3). For a gas at the melt's fO2 use the
+# redox-buffered rows below; these rows fall between the buffered IW+0 and IW+2 rows, as expected. (2) MgSiO3 and Mg2SiO4 do not follow one
 # curve of this form over the whole range: max misfit 82 K and 120 K (SiO2: 14 K). (3) FastChem's SiO2
 # and MgSiO3 data end at 3000 K; onsets there were left out of the fit.
 # species                   cld_A    cld_B    p_coeff  mh_coeff  rho_part  mu_gas   source
 SiO2_steam_IWm2_3000K       11.6521  35941.2  1.3302   1         2648      60.08    FastChem+VapoRock pure H2O unbuffered; x 1.3e-4..1.1e-1; resid rms 3.7 K max 14 K
 MgSiO3_steam_IWm2_3000K     8.3540   30548.3  1.0642   1         3192      100.4    FastChem+VapoRock pure H2O unbuffered; x 7.4e-6..6.3e-3; resid rms 25 K max 82 K
 Mg2SiO4_steam_IWm2_3000K    7.6879   28940.9  0.9280   1         3214      140.7    FastChem+VapoRock pure H2O unbuffered; x 3.7e-6..3.2e-3; resid rms 39 K max 120 K
+
+# ---------------------------------------------------------------------------------------------------------
+# Steam atmospheres over a magma ocean, REDOX-BUFFERED (Dec 2026). As above, but the volatile H:O is set so
+# the gas at (Ts, 1 bar) has the melt's fO2 (VapoRock IW buffer + dlogfO2): H2/H2O ~ 9.3 at IW-2, ~0.93 at
+# IW+0, ~0.093 at IW+2, independent of Ts and rock fraction. Ts = 2600 and 3000 K; rock fraction 1e-4..1e-1
+# of all atoms; fit over 1e-4..10 bar. Same form and use: cld_mh_coeff = 1, SET cld_mh = cld_x_gas = x,
+# cld_optics_species = 'SiO2' / 'MgSiO3'. Name: <condensate>_steam_IW<m2|0|p2>_<Ts>_buf.
+# NOTES: (1) at fixed x and P the curves depend on fO2, hardly on Ts (IW-2 and IW+0: Ts 2600 vs 3000 agree
+# to < 25 K); at IW+2 the two Ts disagree by up to ~130 K (SiO2, x 1e-2: different vapour Si:Na, and
+# points capped at 3000 K). (2) More oxidising gas -> higher Tcond (SiO + H2O -> SiO2 + H2): SiO2 at 0.1 bar,
+# x 1e-3: ~1890 K (IW-2), ~2030 K (IW+0), ~2210-2320 K (IW+2). (3) x is per condensate: MgSiO3 is Mg-limited,
+# its x is ~10-20x smaller than SiO2's for the same rock vapour. (4) MgSiO3 misfit 33-87 K, worst at IW+2
+# near the 3000 K data limit; SiO2 <= 19 K. Use each row inside its x range.
+# species                   cld_A    cld_B    p_coeff  mh_coeff  rho_part  mu_gas   source
+SiO2_steam_IWm2_2600K_buf   10.5268  27433.3  0.9966   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 7.5e-5..7.2e-2; max resid 15 K
+MgSiO3_steam_IWm2_2600K_buf  8.4788   25936.3  0.9877   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 7.0e-6..6.7e-3; max resid 33 K
+SiO2_steam_IW0_2600K_buf    9.3503   27081.2  0.9920   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 6.6e-5..6.1e-2; max resid 14 K
+MgSiO3_steam_IW0_2600K_buf  6.9769   24581.4  0.9132   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 6.2e-6..5.7e-3; max resid 46 K
+SiO2_steam_IWp2_2600K_buf   9.3971   29790.5  1.0890   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 1.8e-5..1.7e-2; max resid 16 K
+MgSiO3_steam_IWp2_2600K_buf  6.5403   25228.3  0.8348   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 1.8e-6..1.7e-3; max resid 74 K; 1 pt at 3000 K limit not fitted
+SiO2_steam_IWm2_3000K_buf   10.5222  27417.2  0.9978   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 9.2e-5..9.0e-2; max resid 17 K
+MgSiO3_steam_IWm2_3000K_buf  8.3857   25953.6  0.9884   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 5.2e-6..5.1e-3; max resid 35 K
+SiO2_steam_IW0_3000K_buf    9.2994   27021.5  0.9930   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 9.8e-5..9.2e-2; max resid 19 K
+MgSiO3_steam_IW0_3000K_buf  6.8904   24650.3  0.9162   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 5.8e-6..5.4e-3; max resid 46 K; 1 pt at 3000 K limit not fitted
+SiO2_steam_IWp2_3000K_buf   11.5974  36937.3  1.3463   1         2648      60.08    FastChem+VapoRock H2O buffered to melt fO2; x 2.0e-5..1.9e-2; max resid 18 K; 1 pt at 3000 K limit not fitted
+MgSiO3_steam_IWp2_3000K_buf  7.8895   29927.1  0.9711   1         3192      100.4    FastChem+VapoRock H2O buffered to melt fO2; x 1.6e-6..1.4e-3; max resid 87 K; 2 pts at 3000 K limit not fitted
