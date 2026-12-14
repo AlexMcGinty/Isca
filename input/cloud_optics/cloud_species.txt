@@ -1,0 +1,24 @@
+# Condensate species for two_stream_scatter_rad (cld_species_file, v1.12).
+# Columns (the GCM reads the first 7; the rest of the line is a note):
+#   species  cld_A  cld_B[K]  cld_p_coeff  cld_mh_coeff  cld_rho_part[kg/m3]  cld_mu_gas[g/mol]  source
+# Condensation curve used by the GCM: Tcond = cld_B / (cld_A - cld_p_coeff log10 P_bar - cld_mh_coeff log10 cld_mh)
+# From Virga (github.com/natashabatalha/virga, virga/pvaps.py and virga/gas_properties.py, Dec 2026):
+#   log10 Pvap[bar] = a - b/T - c_p log10 P[bar] - c_mh log10 mh,  Tcond where Pvap = P
+#   => cld_A = a, cld_B = b, cld_p_coeff = 1 + c_p, cld_mh_coeff = c_mh; rho_p and gas_mw as in gas_properties.py.
+# Tcond is exact for every row. For c_p > 0 (Mg2SiO4, CaTiO3, CaAl12O19) the saturation ratio away from
+# Tcond, used by cld_vapour = excess / cold_trap / tracer, is not Virga's: use 'constant' for those.
+# Checked against Virga with check_cloud_species_table.py.
+# species   cld_A    cld_B    p_coeff  mh_coeff  rho_part  mu_gas   source
+MgSiO3      13.43    28665    1        1         3192      100.4    Visscher et al. 2010 (Virga)
+SiO2        13.168   28265    1        1         2648      60.0     PLACEHOLDER: Virga marks SiO2 not for public use (reference "made up"); undepleted gas source; rho_p is quartz
+Mg2SiO4     14.88    32488    1.2      1.4       3214      140.7    Visscher et al. 2010 (Virga)
+Al2O3       15.24    41481    1        1.66      3987      101.961  diamondback (Virga)
+CaTiO3      30.24    72160    2        2         3987      135.745  Virga
+CaAl12O19   16.46    44021    1.083    1.67      7150      667.843  Virga
+TiO2        13.95    38266    1        1         4250      80.0     Marley et al. 2021 (Virga)
+Fe          7.09     20995    1        0         7875      55.845   Virga (no metallicity term)
+Cr          7.49     20592    1        0         7150      51.996   Virga (no metallicity term)
+MnS         11.5315  23810    1        1         4000      87.0     Virga
+ZnS         12.8117  15873    1        1         4040      97.46    Virga
+Na2S        8.5497   13889    1        0.5       1856      78.05    Virga
+KCl         7.6106   11382    1        0         1990      74.5     Virga (no metallicity term)

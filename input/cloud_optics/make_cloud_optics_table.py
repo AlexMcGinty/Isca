@@ -22,8 +22,10 @@ radius are refused unless --replace (which drops every existing row of that spec
 In the namelist (two_stream_scatter_rad_nml), give the file as an absolute path, since the
 model runs in its own run directory, e.g. in an experiment script
   'cld_optics_file': os.path.join(os.environ['GFDL_BASE'], 'input/cloud_optics/cloud_optics.txt'),
+  'cld_species_file': os.path.join(os.environ['GFDL_BASE'], 'input/cloud_optics/cloud_species.txt'),
   'cld_species': 'MgSiO3', 'cld_r_part': 0.2e-6,
-cld_rho_part and cld_mu_gas are not in the table: set them for the species.
+cld_species_file (cloud_species.txt, v1.12) sets the condensation curve, cld_rho_part and
+cld_mu_gas for the species; without it, set those in the namelist.
 """
 
 import argparse

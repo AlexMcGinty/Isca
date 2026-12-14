@@ -8,7 +8,10 @@
 #                    against analytic results in one column; exits 1 on any FAIL
 #   test_cld_optics : v1.11 cloud-optics table (cld_optics_file): table = namelist values
 #                     bit for bit, and every malformed-table case stops with FATAL
+#   test_cld_species : v1.12 condensate-species table (cld_species_file): table = namelist
+#                      values bit for bit, Tcond from the table row, FATAL cases
 set -e
+set -o pipefail       # a FAIL inside './test | grep' stops the script
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 B=$(mktemp -d); cd "$B"
 F="-O2 -fdefault-real-8 -fdefault-double-8 -cpp -ffree-line-length-none -fcheck=all -ffpe-trap=invalid,zero,overflow"
@@ -18,6 +21,7 @@ gfortran $F "$SRC/tests/test_solvers.f90" scatter_rt_solvers.o -o test_solvers
 gfortran $F "$SRC/tests/drive_column.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o drive_column
 gfortran $F "$SRC/tests/test_cold_trap.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cold_trap
 gfortran $F "$SRC/tests/test_cld_optics.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_optics
+gfortran $F "$SRC/tests/test_cld_species.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_species
 ./test_solvers
 ./drive_column | grep -E "^===|^   (solver|centred|adding|dda|toon89) "
 ./test_cold_trap | grep -v "two_stream_scatter_rad:"
@@ -25,6 +29,12 @@ gfortran $F "$SRC/tests/test_cld_optics.f90" two_stream_scatter_rad.o scatter_rt
 for c in missing_r missing_sp missing_band dup badline badband nofile; do
   set +e; out=$(./test_cld_optics $c 2>&1); st=$?; set -e
   if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'cld_optics_file.*\|cannot open.*')"
+  else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
+done
+./test_cld_species | grep -v "two_stream_scatter_rad:"
+for c in missing_sp dup badline nofile; do
+  set +e; out=$(./test_cld_species $c 2>&1); st=$?; set -e
+  if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'cld_species_file.*\|cannot open.*')"
   else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
 done
 echo "build dir: $B"

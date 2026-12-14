@@ -159,6 +159,14 @@
 !!    in radius, since Mie properties are not monotonic in r.        !!
 !!    cld_rho_part and cld_mu_gas stay namelist inputs. Empty file   !!
 !!    name (default): namelist values, bit-identical to v1.10.       !!
+!!  - v1.12: condensate species from a table (cld_species_file).     !!
+!!    Rows: species cld_A cld_B cld_p_coeff cld_mh_coeff             !!
+!!          cld_rho_part[kg/m3] cld_mu_gas[g/mol] [note...]          !!
+!!    The one row with species = cld_species (case-insensitive) sets !!
+!!    those six values at init, overriding the namelist (FATAL if    !!
+!!    the species is missing or listed twice). cld_mh stays a        !!
+!!    namelist input. Empty file name (default): namelist values.    !!
+!!    input/cloud_optics/cloud_species.txt holds the Virga curves.   !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -193,7 +201,7 @@ private
 
 ! version information
 
-character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.11 2026/12/14$'
+character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.12 2026/12/14$'
 character(len=128) :: tag='Two-stream semi-gray atmosphere with scattering'
 
 
@@ -354,6 +362,9 @@ real    :: cld_g_lw   = 0.0
 ! rows for cld_species at radius cld_r_part replace cld_Q_*_eff, cld_ssa_* and cld_g_*.
 character(len=256) :: cld_optics_file = ''
 real    :: cld_optics_rtol = 1.0e-3     ! relative tolerance on the radius match
+! v1.12: optional table of condensate species (see the header). When set, the row for
+! cld_species replaces cld_A, cld_B, cld_p_coeff, cld_mh_coeff, cld_rho_part, cld_mu_gas.
+character(len=256) :: cld_species_file = ''
 
 ! universal gas constant, J/(kmol K); mu_atm = universal_gas_const / rdgas
 real, parameter :: universal_gas_const = 8314.4621
@@ -414,7 +425,7 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
            cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw, &
-           cld_optics_file, cld_optics_rtol
+           cld_optics_file, cld_optics_rtol, cld_species_file
 
 
 !==================================================================================
@@ -476,6 +487,12 @@ deg_to_rad = pi/180.
 rad_to_deg = 180./pi
 
 call astronomy_init
+
+! v1.12 / v1.11: condensate species and cloud optics from tables, before every check below
+! (which then apply to the table values). The species table also sets cld_rho_part and
+! cld_mu_gas, which the optics table does not.
+if (len_trim(cld_species_file) > 0) call read_cld_species_table()
+if (len_trim(cld_optics_file) > 0) call read_cld_optics_table()
 
 if (do_closein .and. .not. do_tl) then
   call error_mesg('two_stream_scatter_rad','do_closein requires do_tl = .true.', FATAL)
@@ -592,8 +609,6 @@ if (cld_vap /= CLD_VAP_CONSTANT .and. cld_p_coeff <= 0.0) &
 if (cld_f_sed < 0.0) call error_mesg('two_stream_scatter_rad','cld_f_sed must be >= 0.', FATAL)
 if (cld_thick_ptop <= 0.0 .or. cld_thin_nscale <= 0.0) &
   call error_mesg('two_stream_scatter_rad','cld_thick_ptop and cld_thin_nscale must be positive.', FATAL)
-! v1.11: cloud optics from a table (before the checks below, which then apply to its values)
-if (len_trim(cld_optics_file) > 0) call read_cld_optics_table()
 if ((do_cld_lw_opacity .or. do_cld_sw_opacity) .and. .not. do_cld_condensation) &
   call error_mesg('two_stream_scatter_rad','do_cld_lw_opacity/do_cld_sw_opacity require do_cld_condensation = .true.', FATAL)
 if (do_cld_sw_opacity .and. uppercase(trim(sw_optical_depth)) /= 'GENERIC') &
@@ -2184,5 +2199,60 @@ endif
 
 end subroutine read_cld_optics_table
 
+
+! ==================================================================================
+! v1.12: condensate species from a table
+! ==================================================================================
+subroutine read_cld_species_table()
+! Sets cld_A, cld_B, cld_p_coeff, cld_mh_coeff, cld_rho_part and cld_mu_gas from the row of
+! cld_species_file whose first column is cld_species (case-insensitive). Row format:
+!   species  cld_A  cld_B  cld_p_coeff  cld_mh_coeff  cld_rho_part  cld_mu_gas  [note ...]
+! Blank lines and text after '#' are skipped. Every PE reads the file (it is small).
+character(len=512)  :: line
+character(len=64)   :: sp
+character(len=1024) :: msg
+real    :: v(6), vb(6)
+integer :: u, io, nline, nfound, i
+
+nfound = 0; nline = 0; msg = ''
+open(newunit=u, file=trim(cld_species_file), status='old', action='read', iostat=io)
+if (io /= 0) call error_mesg('two_stream_scatter_rad', 'cannot open cld_species_file "'// &
+                             trim(cld_species_file)//'"', FATAL)
+do
+  read(u, '(a)', iostat=io) line
+  if (io /= 0) exit
+  nline = nline + 1
+  i = index(line, '#')
+  if (i > 0) line(i:) = ' '
+  if (len_trim(line) == 0) cycle
+  read(line, *, iostat=io) sp, v
+  if (io /= 0) then
+    write(msg, '(a,i0,a)') 'cld_species_file "'//trim(cld_species_file)//'", line ', nline, &
+         ': expected  species cld_A cld_B cld_p_coeff cld_mh_coeff cld_rho_part cld_mu_gas'
+    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+  endif
+  if (len_trim(msg) + len_trim(sp) + 2 < len(msg)) msg = trim(msg)//' '//trim(sp)
+  if (uppercase(trim(sp)) /= uppercase(trim(cld_species))) cycle
+  nfound = nfound + 1
+  vb = v
+enddo
+close(u)
+
+if (nfound == 0) call error_mesg('two_stream_scatter_rad', 'cld_species_file "'// &
+    trim(cld_species_file)//'" has no row for cld_species = "'//trim(cld_species)// &
+    '"; species in the file:'//trim(msg), FATAL)
+if (nfound > 1) call error_mesg('two_stream_scatter_rad', 'cld_species_file "'// &
+    trim(cld_species_file)//'" has more than one row for '//trim(cld_species), FATAL)
+
+cld_A = vb(1); cld_B = vb(2); cld_p_coeff = vb(3); cld_mh_coeff = vb(4)
+cld_rho_part = vb(5); cld_mu_gas = vb(6)
+if (mpp_pe() == 0) then
+  write(*,'(a)') ' two_stream_scatter_rad: '//trim(cld_species)//' from '//trim(cld_species_file)// &
+       ' (namelist values overridden)'
+  write(*,'(a,f9.4,f11.2,2f8.4,a,f9.2,a,f9.3)') ' two_stream_scatter_rad:   cld_A, cld_B, p_coeff, mh_coeff =', &
+       cld_A, cld_B, cld_p_coeff, cld_mh_coeff, ';  rho_part =', cld_rho_part, ', mu_gas =', cld_mu_gas
+endif
+
+end subroutine read_cld_species_table
 
 end module two_stream_scatter_rad_mod
