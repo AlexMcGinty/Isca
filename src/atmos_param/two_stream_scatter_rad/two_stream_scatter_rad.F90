@@ -409,7 +409,7 @@ integer :: id_olr, id_swdn_sfc, id_swdn_toa, id_swup_toa, &
            id_flux_lw_up, id_flux_lw_down, id_flux_sw_up, id_flux_sw_down, &
            id_flux_sw_down_direct, id_co2, &
            id_tcond_cld, id_cld_cond_flag, id_cld_flag, id_p_cbase_cld, id_p_ctop_cld, &
-           id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld, id_qt_frac_cld, id_cond_frac_cld
+           id_mgas_cld, id_tau_lw_cld, id_tau_sw_cld, id_qt_frac_cld, id_cond_frac_cld, id_rad_p_half
 
 character(len=18), parameter :: mod_name = 'two_stream_scatter'
 
@@ -759,6 +759,10 @@ endif
         register_diag_field ( mod_name, 'flux_sw', axes(half), Time, &
                'Net shortwave radiative flux (positive up)', &
                'W/m^2', missing_value=missing_value               )
+
+    id_rad_p_half = &
+        register_diag_field ( mod_name, 'rad_p_half', axes(half), Time, &
+               'Interface pressure used by radiation', 'Pa', missing_value=missing_value )
 
     id_flux_lw_up = &
         register_diag_field ( mod_name, 'flux_lw_up', axes(half), Time, &
@@ -1356,6 +1360,9 @@ endif
 if ( id_flux_sw > 0 ) then
    used = send_data ( id_flux_sw, sw_flux, Time_diag)
 endif
+ if ( id_rad_p_half > 0 ) then
+    used = send_data ( id_rad_p_half, p_half, Time_diag)
+ endif
 ! Upward and downward fluxes 
 if ( id_flux_lw_up > 0 ) then
   used = send_data ( id_flux_lw_up, lw_up, Time_diag)
