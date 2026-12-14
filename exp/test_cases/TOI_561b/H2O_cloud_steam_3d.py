@@ -1,6 +1,16 @@
 """
-1 bar pure-H2O TOI-561b run with MgSiO3 clouds using the steam-atmosphere condensation curve and the
-Mie optics table (two_stream_scatter_rad v1.12.1).
+1 bar pure-H2O TOI-561b runs with MgSiO3 or SiO2 clouds using the steam-atmosphere condensation curves
+and the Mie optics table (two_stream_scatter_rad v1.12.1). The MgSiO3 run is described below; the SiO2
+run (h2o_1bar_cld_sio2_steam, added Dec 14) differs only in species:
+  * curve SiO2_steam_IWm2_3000K (cld_A 11.6521, cld_B 35941.2, cld_p_coeff 1.3302; fit misfit <= 14 K),
+    cld_rho_part 2648 kg/m3, cld_mu_gas 60.08 g/mol (Virga, quartz density) from the species row
+  * optics SiO2, r = 0.2 um: Q_ext / w0 / g = 1.6238 / 0.9930 / 0.6649 (sw), 0.0013 / 0.4991 / 0.0120 (lw)
+  * same x = cld_mh = 1e-3 (here Si atoms per gas molecule)
+  Expected Tcond at x = 1e-3: 1928 K at 1 mbar, 2076 K at 10 mbar, 2249 K at 0.1 bar, 2388 K at 0.5 bar,
+  i.e. 80-330 K BELOW the clear-sky dayside mean at every level (MgSiO3: above it below ~15 mbar), so
+  dayside SiO2 cloud only where the dayside is colder than its mean (terminators, high latitudes);
+  dayside-mean condensation at 0.1 bar needs x ~ 4e-3. Per unit x the SiO2 cloud is optically thinner
+  than the MgSiO3 one (tau ~ Q mu / rho: 0.71 of MgSiO3's in the sw).
 
 What changes from the control h2o_1bar_cld_rr_none (H2O_cloud_ptop_3d.py):
   * condensation curve: cloud_species.txt row MgSiO3_steam_IWm2_3000K (FastChem equilibrium in pure
@@ -29,10 +39,12 @@ over the last 10 segments and the heat storage passes (Check_cloud_3d.py prints 
 
 Usage
   python H2O_cloud_steam_3d.py --dry-run        # tables, Tcond profile, namelist differences
-  python H2O_cloud_steam_3d.py                  # N_SEG segments (resumes)
-  sbatch run_h2o_cloud_steam_3d.sh
+  python H2O_cloud_steam_3d.py h2o_1bar_cld_sio2_steam    # one run, N_SEG segments (resumes)
+  sbatch run_h2o_cloud_steam_3d.sh                         # MgSiO3 run (default)
+  sbatch run_h2o_cloud_steam_3d.sh h2o_1bar_cld_sio2_steam # SiO2 run
 Checks
   python Check_cloud_3d.py h2o_1bar_cld_mgsio3_steam h2o_1bar_cld_rr_none h2o_1bar_AD_sp2 --nseg 10 --maps
+  python Check_cloud_3d.py h2o_1bar_cld_sio2_steam h2o_1bar_cld_mgsio3_steam h2o_1bar_cld_rr_none --nseg 10 --maps
 Needs two_stream_scatter_rad v1.12.1 (cld_optics_species). Do not change or pull the code while
 runs are going.
 """
@@ -61,6 +73,7 @@ N_SEG = 30
 # name: (species row, optics species, particle radius [m], condensable mole fraction x)
 RUNS = {
     'h2o_1bar_cld_mgsio3_steam': ('MgSiO3_steam_IWm2_3000K', 'MgSiO3', 0.2e-6, 1e-3),
+    'h2o_1bar_cld_sio2_steam':   ('SiO2_steam_IWm2_3000K',   'SiO2',   0.2e-6, 1e-3),
 }
 # the R&R / grey-cloud values the tables replace; removed so the namelist shows what is used
 FROM_TABLES = ['cld_A', 'cld_B', 'cld_p_coeff', 'cld_mh_coeff', 'cld_rho_part', 'cld_mu_gas',
