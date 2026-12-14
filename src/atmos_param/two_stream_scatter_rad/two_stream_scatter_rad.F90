@@ -167,6 +167,9 @@
 !!    the species is missing or listed twice). cld_mh stays a        !!
 !!    namelist input. Empty file name (default): namelist values.    !!
 !!    input/cloud_optics/cloud_species.txt holds the Virga curves.   !!
+!!  - v1.12.1: cld_optics_species names the optics-table species     !!
+!!    ('' = cld_species), so a species row such as                   !!
+!!    SiO2_steam_IWm2_3000K can use the SiO2 optics rows.            !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -201,7 +204,7 @@ private
 
 ! version information
 
-character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.12 2026/12/14$'
+character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.12.1 2026/12/14$'
 character(len=128) :: tag='Two-stream semi-gray atmosphere with scattering'
 
 
@@ -361,6 +364,9 @@ real    :: cld_g_lw   = 0.0
 ! v1.11: optional table of cloud optical properties (see the header). When set, the
 ! rows for cld_species at radius cld_r_part replace cld_Q_*_eff, cld_ssa_* and cld_g_*.
 character(len=256) :: cld_optics_file = ''
+! v1.12.1: species label of the optics rows; '' (default) = cld_species. Lets a species row named
+! e.g. 'SiO2_steam_IWm2_3000K' in cld_species_file use the 'SiO2' optics rows.
+character(len=64)  :: cld_optics_species = ''
 real    :: cld_optics_rtol = 1.0e-3     ! relative tolerance on the radius match
 ! v1.12: optional table of condensate species (see the header). When set, the row for
 ! cld_species replaces cld_A, cld_B, cld_p_coeff, cld_mh_coeff, cld_rho_part, cld_mu_gas.
@@ -425,7 +431,7 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
            cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw, &
-           cld_optics_file, cld_optics_rtol, cld_species_file
+           cld_optics_file, cld_optics_rtol, cld_species_file, cld_optics_species
 
 
 !==================================================================================
@@ -2127,7 +2133,10 @@ real    :: lam_b(2), q_b(2), w_b(2), g_b(2)
 integer :: u, io, nline, ib, nfound(2), nr, i
 character(len=1024) :: msg
 character(len=16) :: rtxt
+character(len=64) :: osp            ! species label looked up in the optics table
 
+osp = cld_optics_species
+if (len_trim(osp) == 0) osp = cld_species
 r_want = cld_r_part * 1.0e6
 nfound = 0; nr = 0; nline = 0
 open(newunit=u, file=trim(cld_optics_file), status='old', action='read', iostat=io)
@@ -2146,7 +2155,7 @@ do
          ': expected  species r_um band lambda_um Q_ext w0 g'
     call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
   endif
-  if (uppercase(trim(sp)) /= uppercase(trim(cld_species))) cycle
+  if (uppercase(trim(sp)) /= uppercase(trim(osp))) cycle
   if (nr < nmax_r) then
     if (.not. any(abs(radii(1:nr) - r_um) <= cld_optics_rtol*max(r_um, tiny(r_um)))) then
       nr = nr + 1; radii(nr) = r_um
@@ -2168,13 +2177,13 @@ close(u)
 
 write(rtxt, '(g12.5)') r_want
 if (any(nfound > 1)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
-    trim(cld_optics_file)//'" has more than one row per band for '//trim(cld_species)// &
+    trim(cld_optics_file)//'" has more than one row per band for '//trim(osp)// &
     ' at r = '//trim(adjustl(rtxt))//' um', FATAL)
 if (any(nfound == 0)) then
   if (nr == 0) then
-    msg = 'no rows for species "'//trim(cld_species)//'"'
+    msg = 'no rows for species "'//trim(osp)//'"'
   else
-    msg = 'radii in the table for '//trim(cld_species)//' (um):'
+    msg = 'radii in the table for '//trim(osp)//' (um):'
     do i = 1, nr
       write(rtxt, '(g12.5)') radii(i)
       msg = trim(msg)//' '//trim(adjustl(rtxt))
@@ -2182,7 +2191,7 @@ if (any(nfound == 0)) then
   endif
   write(rtxt, '(g12.5)') r_want
   call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'//trim(cld_optics_file)// &
-       '": no '//trim(merge('sw', 'lw', nfound(1) == 0))//' row for '//trim(cld_species)// &
+       '": no '//trim(merge('sw', 'lw', nfound(1) == 0))//' row for '//trim(osp)// &
        ' at cld_r_part = '//trim(adjustl(rtxt))//' um; '//trim(msg), FATAL)
 endif
 
@@ -2190,7 +2199,7 @@ cld_Q_sw_eff = q_b(1); cld_ssa_sw = w_b(1); cld_g_sw = g_b(1)
 cld_Q_lw_eff = q_b(2); cld_ssa_lw = w_b(2); cld_g_lw = g_b(2)
 if (mpp_pe() == 0) then
   write(*,'(a)') ' two_stream_scatter_rad: cloud optics from '//trim(cld_optics_file)//' for '// &
-       trim(cld_species)//', r = '//trim(adjustl(rtxt))//' um (namelist Q, ssa, g overridden)'
+       trim(osp)//', r = '//trim(adjustl(rtxt))//' um (namelist Q, ssa, g overridden)'
   write(*,'(a,f8.4,a,3f9.4)') ' two_stream_scatter_rad:   SW row lambda =', lam_b(1), ' um: Q, ssa, g =', &
        q_b(1), w_b(1), g_b(1)
   write(*,'(a,f8.4,a,3f9.4)') ' two_stream_scatter_rad:   LW row lambda =', lam_b(2), ' um: Q, ssa, g =', &

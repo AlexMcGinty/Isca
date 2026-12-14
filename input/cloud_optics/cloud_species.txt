@@ -22,3 +22,22 @@ MnS         11.5315  23810    1        1         4000      87.0     Virga
 ZnS         12.8117  15873    1        1         4040      97.46    Virga
 Na2S        8.5497   13889    1        0.5       1856      78.05    Virga
 KCl         7.6106   11382    1        0         1990      74.5     Virga (no metallicity term)
+
+# ---------------------------------------------------------------------------------------------------------
+# Steam atmospheres over a magma ocean (Dec 2026). FastChem equilibrium condensation, one condensate at a
+# time, in pure H2O mixed with VapoRock rock vapour (BSE-type melt, Ts = 3000 K, IW-2; vapour mostly SiO,
+# Si:Mg ~ 17:1), rock fraction 1e-4..1e-1 of all atoms; fitted over 1e-4..10 bar (fastchem_claude_vaporock
+# run_tcond.py). Fitted form: Tcond = cld_B / (cld_A - cld_p_coeff log10 P_bar - log10 x), with x the
+# condensable mole fraction (condensate formula units per gas molecule; MgSiO3: min(Mg, Si);
+# Mg2SiO4: min(Mg/2, Si)). With cld_mh_coeff = 1 the GCM's curve is exactly that form:
+#   SET cld_mh = cld_x_gas = x   (cld_x_gas is also the vapour amount of the cloud mass), and for the
+#   optics table cld_optics_species = 'SiO2' / 'MgSiO3' (two_stream_scatter_rad >= v1.12.1; no Mg2SiO4 optics yet)
+# CAVEATS: (1) the H2O is NOT redox-buffered to the melt: pure steam (log fO2 ~ -1.3 at 3000 K) is ~3 dex
+# more oxidising than IW-2, so these Tcond are UPPER LIMITS for an IW-2 magma (estimated ~200 K lower for
+# SiO2, ~400 K for MgSiO3 if the gas matched the melt's fO2). (2) MgSiO3 and Mg2SiO4 do not follow one
+# curve of this form over the whole range: max misfit 82 K and 120 K (SiO2: 14 K). (3) FastChem's SiO2
+# and MgSiO3 data end at 3000 K; onsets there were left out of the fit.
+# species                   cld_A    cld_B    p_coeff  mh_coeff  rho_part  mu_gas   source
+SiO2_steam_IWm2_3000K       11.6521  35941.2  1.3302   1         2648      60.08    FastChem+VapoRock pure H2O unbuffered; x 1.3e-4..1.1e-1; resid rms 3.7 K max 14 K
+MgSiO3_steam_IWm2_3000K     8.3540   30548.3  1.0642   1         3192      100.4    FastChem+VapoRock pure H2O unbuffered; x 7.4e-6..6.3e-3; resid rms 25 K max 82 K
+Mg2SiO4_steam_IWm2_3000K    7.6879   28940.9  0.9280   1         3214      140.7    FastChem+VapoRock pure H2O unbuffered; x 3.7e-6..3.2e-3; resid rms 39 K max 120 K

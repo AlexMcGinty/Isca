@@ -8,6 +8,8 @@
 !     O3 species match is case-insensitive ('mgsio3'), comments, blank lines and rows of
 !        other species are skipped, and r = 0.2000001 um matches 0.2 um (cld_optics_rtol)
 !     O4 empty cld_optics_file uses the namelist values (cloud tau_sw scales with cld_Q_sw_eff)
+!     O5 v1.12.1 cld_optics_species: cld_species = 'MgSiO3_steam_x' with cld_optics_species =
+!        'MgSiO3' is bit-identical to the MgSiO3 table run
 !   failure cases, each must stop with status 2 (FATAL), checked by run_tests.sh:
 !     missing_r     radius not in the table (0.5 um)
 !     missing_sp    species not in the table
@@ -85,6 +87,11 @@ call check('O4 no table: namelist Q used (tau_sw ratio = 0.5 / 2.1165)', &
      maxval(abs(r1(n+3:2*n+2) * 2.1165 - r2(n+3:2*n+2) * 0.5)) <= 1e-12 * maxval(r2(n+3:2*n+2)) &
      .and. any(r1 /= r2))
 
+! O5
+call run('MgSiO3', 0.2e-6, 'table.txt', r1)
+call run('MgSiO3_steam_x', 0.2e-6, 'table.txt', r2, osp='MgSiO3')
+call check('O5 cld_optics_species selects the optics rows', all(r1 == r2))
+
 if (nfail > 0) then
   print '(i0,a)', nfail, ' FAIL'
   stop 1
@@ -127,11 +134,12 @@ end subroutine
 ! One column call; res = [tdt(1:n), swsfc, lwdn, cld_tau_sw(1:n), cld_tau_lw(1:n)].
 ! q = [Q_sw, ssa_sw, g_sw, Q_lw, ssa_lw, g_lw] typed into the namelist (else placeholders,
 ! which the table must override).
-subroutine run(species, r_part, table, res, q)
+subroutine run(species, r_part, table, res, q, osp)
   character(len=*), intent(in) :: species, table
   real, intent(in) :: r_part
   real, allocatable, intent(out) :: res(:)
   real, intent(in), optional :: q(6)
+  character(len=*), intent(in), optional :: osp
   real :: qq(6)
   integer :: u, axes(4), k
   type(time_type) :: Time
@@ -154,6 +162,11 @@ subroutine run(species, r_part, table, res, q)
   write(u,'(a,6(es14.7,a))') ' cld_Q_sw_eff = ', qq(1), ', cld_ssa_sw = ', qq(2), ', cld_g_sw = ', qq(3), &
        ', cld_Q_lw_eff = ', qq(4), ', cld_ssa_lw = ', qq(5), ', cld_g_lw = ', qq(6), ','
   write(u,'(a)') ' cld_optics_file = '''//table//''','
+  if (present(osp)) then
+    write(u,'(a)') ' cld_optics_species = '''//osp//''','
+  else
+    write(u,'(a)') ' cld_optics_species = '''','
+  endif
   write(u,'(a)') '/'
   close(u)
 

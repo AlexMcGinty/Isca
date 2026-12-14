@@ -61,6 +61,9 @@ def main():
     nfail = 0
     P = np.logspace(-6, 2, 17)
     for sp, A, B, pc, mc, rho, mu in read_table(a.table):
+        if not hasattr(pv, sp):
+            print(f'skip  {sp:10s} not a Virga species (e.g. a FastChem steam fit): nothing to compare')
+            continue
         worst = 0.
         for mh in (1., 100., 1000.):
             tc = B / (A - pc * np.log10(P) - mc * np.log10(mh))
