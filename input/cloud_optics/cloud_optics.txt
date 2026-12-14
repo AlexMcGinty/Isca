@@ -1,0 +1,9 @@
+# Cloud optical properties for two_stream_scatter_rad (cld_optics_file, v1.11).
+# The GCM reads the first 7 columns; Q_sca and Q_abs are kept for reference.
+# band: sw (used for the stellar band) or lw (thermal band). One row per band per
+# species and radius. Built with make_cloud_optics_table.py.
+# species   r_um      band  lambda_um   Q_ext     w0        g         Q_sca     Q_abs
+MgSiO3      0.2       sw    0.5394      2.1165    0.9919    0.6512    2.0994    0.0171
+MgSiO3      0.2       lw    5           0.0018    0.4917    0.0124    0.0009    0.0009
+MgSiO3      1         sw    0.5394      2.8904    0.9651    0.7965    2.7896    0.1008
+MgSiO3      1         lw    5           0.4302    0.9839    0.33      0.4233    0.0069

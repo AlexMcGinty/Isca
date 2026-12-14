@@ -6,6 +6,8 @@
 #                  clear sky and a thick cloud deck, each solver vs its own 64x-refined run
 #   test_cold_trap : v1.9 cld_vapour options ('constant' = v1.8 tau, 'excess', 'cold_trap')
 #                    against analytic results in one column; exits 1 on any FAIL
+#   test_cld_optics : v1.11 cloud-optics table (cld_optics_file): table = namelist values
+#                     bit for bit, and every malformed-table case stops with FATAL
 set -e
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 B=$(mktemp -d); cd "$B"
@@ -15,7 +17,14 @@ gfortran $F -c "$SRC/two_stream_scatter_rad.F90"
 gfortran $F "$SRC/tests/test_solvers.f90" scatter_rt_solvers.o -o test_solvers
 gfortran $F "$SRC/tests/drive_column.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o drive_column
 gfortran $F "$SRC/tests/test_cold_trap.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cold_trap
+gfortran $F "$SRC/tests/test_cld_optics.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_optics
 ./test_solvers
 ./drive_column | grep -E "^===|^   (solver|centred|adding|dda|toon89) "
 ./test_cold_trap | grep -v "two_stream_scatter_rad:"
+./test_cld_optics | grep -v "two_stream_scatter_rad:"
+for c in missing_r missing_sp missing_band dup badline badband nofile; do
+  set +e; out=$(./test_cld_optics $c 2>&1); st=$?; set -e
+  if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'cld_optics_file.*\|cannot open.*')"
+  else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
+done
 echo "build dir: $B"

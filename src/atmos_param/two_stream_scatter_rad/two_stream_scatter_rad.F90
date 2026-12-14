@@ -147,6 +147,18 @@
 !!    e can exceed 1. The tracer is passive here (condensation does  !!
 !!    not remove vapour). cld_mu_gas stays the condensate's (one     !!
 !!    condensate formula unit per tracer molecule).                  !!
+!!  - v1.11: cloud optics from a table (cld_optics_file). Rows:      !!
+!!      species  r_um  band  lambda_um  Q_ext  w0  g  [ignored...]   !!
+!!    band = sw | lw; '#' starts a comment. At init the rows with    !!
+!!    species = cld_species (case-insensitive) and r_um = cld_r_part !!
+!!    (in um, to relative tolerance cld_optics_rtol) set             !!
+!!    cld_Q_sw_eff, cld_ssa_sw, cld_g_sw (sw row) and cld_Q_lw_eff,  !!
+!!    cld_ssa_lw, cld_g_lw (lw row), overriding the namelist values. !!
+!!    Exactly one row per band is required (FATAL otherwise, with   !!
+!!    the radii the table has for that species): no interpolation   !!
+!!    in radius, since Mie properties are not monotonic in r.        !!
+!!    cld_rho_part and cld_mu_gas stay namelist inputs. Empty file   !!
+!!    name (default): namelist values, bit-identical to v1.10.       !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -181,7 +193,7 @@ private
 
 ! version information
 
-character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.8 2026/12/04$'
+character(len=128) :: version='$Id: two_stream_scatter_rad.F90,v 1.11 2026/12/14$'
 character(len=128) :: tag='Two-stream semi-gray atmosphere with scattering'
 
 
@@ -338,6 +350,11 @@ real    :: cld_ssa_lw = 0.0
 real    :: cld_g_sw   = 0.0
 real    :: cld_g_lw   = 0.0
 
+! v1.11: optional table of cloud optical properties (see the header). When set, the
+! rows for cld_species at radius cld_r_part replace cld_Q_*_eff, cld_ssa_* and cld_g_*.
+character(len=256) :: cld_optics_file = ''
+real    :: cld_optics_rtol = 1.0e-3     ! relative tolerance on the radius match
+
 ! universal gas constant, J/(kmol K); mu_atm = universal_gas_const / rdgas
 real, parameter :: universal_gas_const = 8314.4621
 
@@ -396,7 +413,8 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            cld_extent, cld_thick_ptop, cld_thin_nscale, cld_vapour, cld_f_sed, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
-           cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw
+           cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw, &
+           cld_optics_file, cld_optics_rtol
 
 
 !==================================================================================
@@ -574,6 +592,8 @@ if (cld_vap /= CLD_VAP_CONSTANT .and. cld_p_coeff <= 0.0) &
 if (cld_f_sed < 0.0) call error_mesg('two_stream_scatter_rad','cld_f_sed must be >= 0.', FATAL)
 if (cld_thick_ptop <= 0.0 .or. cld_thin_nscale <= 0.0) &
   call error_mesg('two_stream_scatter_rad','cld_thick_ptop and cld_thin_nscale must be positive.', FATAL)
+! v1.11: cloud optics from a table (before the checks below, which then apply to its values)
+if (len_trim(cld_optics_file) > 0) call read_cld_optics_table()
 if ((do_cld_lw_opacity .or. do_cld_sw_opacity) .and. .not. do_cld_condensation) &
   call error_mesg('two_stream_scatter_rad','do_cld_lw_opacity/do_cld_sw_opacity require do_cld_condensation = .true.', FATAL)
 if (do_cld_sw_opacity .and. uppercase(trim(sw_optical_depth)) /= 'GENERIC') &
@@ -2075,5 +2095,94 @@ T=-X(K)
 CALL DAXPY(LM,T,A(LA,K),X(LB))
 ENDDO
 END SUBROUTINE NSBSLV
+
+! ==================================================================================
+! v1.11: cloud optical properties from a table
+! ==================================================================================
+subroutine read_cld_optics_table()
+! Sets cld_Q_sw_eff, cld_ssa_sw, cld_g_sw and cld_Q_lw_eff, cld_ssa_lw, cld_g_lw from the
+! rows of cld_optics_file for species cld_species and radius cld_r_part. Row format:
+!   species  r_um  band(sw|lw)  lambda_um  Q_ext  w0  g  [anything after is ignored]
+! Blank lines and text after '#' are skipped. Every PE reads the file (it is small).
+integer, parameter :: nmax_r = 200
+character(len=512) :: line
+character(len=64)  :: sp, band
+real    :: r_um, lam, q, w, g, r_want, radii(nmax_r)
+real    :: lam_b(2), q_b(2), w_b(2), g_b(2)
+integer :: u, io, nline, ib, nfound(2), nr, i
+character(len=1024) :: msg
+character(len=16) :: rtxt
+
+r_want = cld_r_part * 1.0e6
+nfound = 0; nr = 0; nline = 0
+open(newunit=u, file=trim(cld_optics_file), status='old', action='read', iostat=io)
+if (io /= 0) call error_mesg('two_stream_scatter_rad', 'cannot open cld_optics_file "'// &
+                             trim(cld_optics_file)//'"', FATAL)
+do
+  read(u, '(a)', iostat=io) line
+  if (io /= 0) exit
+  nline = nline + 1
+  i = index(line, '#')
+  if (i > 0) line(i:) = ' '
+  if (len_trim(line) == 0) cycle
+  read(line, *, iostat=io) sp, r_um, band, lam, q, w, g
+  if (io /= 0) then
+    write(msg, '(a,i0,a)') 'cld_optics_file "'//trim(cld_optics_file)//'", line ', nline, &
+         ': expected  species r_um band lambda_um Q_ext w0 g'
+    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+  endif
+  if (uppercase(trim(sp)) /= uppercase(trim(cld_species))) cycle
+  if (nr < nmax_r) then
+    if (.not. any(abs(radii(1:nr) - r_um) <= cld_optics_rtol*max(r_um, tiny(r_um)))) then
+      nr = nr + 1; radii(nr) = r_um
+    endif
+  endif
+  if (abs(r_um - r_want) > cld_optics_rtol * r_want) cycle
+  select case (uppercase(trim(band)))
+  case ('SW'); ib = 1
+  case ('LW'); ib = 2
+  case default
+    write(msg, '(a,i0,a)') 'cld_optics_file "'//trim(cld_optics_file)//'", line ', nline, &
+         ': band must be sw or lw, got "'//trim(band)//'"'
+    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+  end select
+  nfound(ib) = nfound(ib) + 1
+  lam_b(ib) = lam; q_b(ib) = q; w_b(ib) = w; g_b(ib) = g
+enddo
+close(u)
+
+write(rtxt, '(g12.5)') r_want
+if (any(nfound > 1)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
+    trim(cld_optics_file)//'" has more than one row per band for '//trim(cld_species)// &
+    ' at r = '//trim(adjustl(rtxt))//' um', FATAL)
+if (any(nfound == 0)) then
+  if (nr == 0) then
+    msg = 'no rows for species "'//trim(cld_species)//'"'
+  else
+    msg = 'radii in the table for '//trim(cld_species)//' (um):'
+    do i = 1, nr
+      write(rtxt, '(g12.5)') radii(i)
+      msg = trim(msg)//' '//trim(adjustl(rtxt))
+    enddo
+  endif
+  write(rtxt, '(g12.5)') r_want
+  call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'//trim(cld_optics_file)// &
+       '": no '//trim(merge('sw', 'lw', nfound(1) == 0))//' row for '//trim(cld_species)// &
+       ' at cld_r_part = '//trim(adjustl(rtxt))//' um; '//trim(msg), FATAL)
+endif
+
+cld_Q_sw_eff = q_b(1); cld_ssa_sw = w_b(1); cld_g_sw = g_b(1)
+cld_Q_lw_eff = q_b(2); cld_ssa_lw = w_b(2); cld_g_lw = g_b(2)
+if (mpp_pe() == 0) then
+  write(*,'(a)') ' two_stream_scatter_rad: cloud optics from '//trim(cld_optics_file)//' for '// &
+       trim(cld_species)//', r = '//trim(adjustl(rtxt))//' um (namelist Q, ssa, g overridden)'
+  write(*,'(a,f8.4,a,3f9.4)') ' two_stream_scatter_rad:   SW row lambda =', lam_b(1), ' um: Q, ssa, g =', &
+       q_b(1), w_b(1), g_b(1)
+  write(*,'(a,f8.4,a,3f9.4)') ' two_stream_scatter_rad:   LW row lambda =', lam_b(2), ' um: Q, ssa, g =', &
+       q_b(2), w_b(2), g_b(2)
+endif
+
+end subroutine read_cld_optics_table
+
 
 end module two_stream_scatter_rad_mod
