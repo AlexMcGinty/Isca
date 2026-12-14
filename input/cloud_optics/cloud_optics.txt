@@ -3,6 +3,10 @@
 # band: sw (used for the stellar band) or lw (thermal band). One row per band per
 # species and radius. Built with make_cloud_optics_table.py.
 # species   r_um      band  lambda_um   Q_ext     w0        g         Q_sca     Q_abs
+Al2O3       0.2       sw    0.5394      2.0519    0.9169    0.6648    1.8815    0.1704
+Al2O3       0.2       lw    5           0.0105    0.0791    0.0123    0.0008    0.0097
+Al2O3       1         sw    0.5394      2.7687    0.743     0.8594    2.0571    0.7116
+Al2O3       1         lw    5           0.4655    0.8444    0.3304    0.3931    0.0724
 Fe          0.2       sw    0.5394      2.4       0.9434    0.3456    2.2641    0.1359
 Fe          0.2       lw    5           0.0756    0.1603    -0.1945   0.0121    0.0635
 Fe          1         sw    0.5394      2.1696    0.9514    0.5225    2.0641    0.1055
