@@ -296,10 +296,10 @@ def visscher_mgsio3(P, mh=1.):
 # ---------------------------------------------------------------------------- main
 def describe_gas(el, vapour):
     """Element ratios of the input gas worth checking against the VapoRock case."""
-    # free oxygen: O beyond what H2O and CO2 would hold (positive = oxidised vapour)
+    # oxygen beyond what H2O and CO2 hold: the rock vapour's O (in SiO, SiO2, O2, ...)
     o_free = el.get('O', 0.) - 0.5 * el.get('H', 0.) - 2. * el.get('C', 0.)
     parts = [f'{e} {el[e]:.2e}' for e in ('Si', 'Mg', 'Fe', 'Na', 'Al', 'Ca') if el.get(e, 0) > 0]
-    return (f'free O (beyond H2O, CO2) {o_free:+.2e}, atoms per input gas molecule: '
+    return (f'O beyond H2O and CO2 (rock-vapour O, oxides included) {o_free:+.2e}, atoms per input gas molecule: '
             + ', '.join(parts))
 
 
