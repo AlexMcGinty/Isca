@@ -149,7 +149,11 @@ class Series:
         self.segs = CC.seg_dirs(self.path)
         self.ok = bool(self.segs)
         if not self.ok:
-            print(f'  {label}: {name} not found ({self.path}), skipped')
+            where = (self.path if (os.sep in name or os.path.isdir(name)) else
+                     ' or '.join(os.path.join(CC.DATA, r, name) for r in CC.EXP_ROOTS))
+            print(f'  {label}: no completed segment (run0001, ...) in {where}, skipped. Isca '
+                  'moves a segment there only when it finishes: check the job is running '
+                  '(squeue) and its log')
             return
         ds = CC.open_segs(self.segs, vars_=VARS)
         self.cloudy = 'cld_flag' in ds
