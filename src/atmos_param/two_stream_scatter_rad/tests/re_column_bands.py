@@ -133,7 +133,11 @@ if __name__ == '__main__':
         p, T = read_agni(f)
         agni[round(np.log10(p.max()), 1)] = (f, p, T)
     print(f'p >= {a.pmin:g} Pa; dT = column - reference: rms / max (at p [hPa])')
-    print(f"{'file':22s} {'res':>8s} {'Ts':>8s} {'Ts exact':>8s} {'vs exact':>24s} {'vs AGNI':>24s}")
+    print(f"{'file':22s} {'res':>8s} {'Ts':>8s} {'Ts exact':>8s} {'vs exact':>24s} {'vs AGNI':>24s} "
+          f"{'fit/AGNI':>9s} {'(AGNI p)':>9s}")
+    if agni:
+        print("  fit/AGNI: exact RE with these bands vs AGNI on the same Isca levels (the fit's own error);"
+              " (AGNI p): same on AGNI's levels, as weighted in the fitting notebook")
     for f in a.files:
         p, T, Ts, res = read_col(f)
         ps = p[-1] + 0.5 * (p[-1] - p[-2])                              # approximate; only for the grid
@@ -141,10 +145,18 @@ if __name__ == '__main__':
         pe, Te, Tse = exact_profile(o, p[0], ps, a.mu)
         r, mx, pm = stats(p, T, pe, Te, a.pmin)
         s_ex = f'{r:6.1f} / {mx:+7.1f} ({pm/100:7.3g})'
-        s_ag = ''
+        s_ag = s_ea = s_ln = ''
         key = round(np.log10(ps), 1)
         if key in agni:
             _, pa, Ta = agni[key]
             r2, mx2, pm2 = stats(p, T, pa, Ta, a.pmin)
             s_ag = f'{r2:6.1f} / {mx2:+7.1f} ({pm2/100:7.3g})'
-        print(f'{f:22s} {res:8.1e} {Ts:8.1f} {Tse:8.1f} {s_ex:>24s} {s_ag:>24s}')
+            # the fit itself (exact RE with these bands) on the same Isca levels: what the module adds
+            # is the difference between this and 'vs AGNI'
+            Tex = np.interp(np.log(p), np.log(pe), Te)
+            r3, _, _ = stats(p, Tex, pa, Ta, a.pmin)
+            s_ea = f'{r3:6.1f}'
+            # the fit on AGNI's own levels (as in the fitting notebook, which also drops convective layers)
+            r4, _, _ = stats(pa, np.interp(np.log(pa), np.log(pe), Te), pa, Ta, max(a.pmin, pe[0]))
+            s_ln = f'{r4:6.1f}'
+        print(f'{f:22s} {res:8.1e} {Ts:8.1f} {Tse:8.1f} {s_ex:>24s} {s_ag:>24s} {s_ea:>9s} {s_ln:>9s}')
