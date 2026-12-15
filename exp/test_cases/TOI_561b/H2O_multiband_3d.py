@@ -12,6 +12,9 @@ Runs (omega = 0, black surface, no clouds)
   name             Ps      levels  radiation
   h2o_1bar_MB      1 bar   40      adding / dda, 4 SW + 3 LW bands (BANDS['joint_lw3'])   main test
   h2o_10bar_MB     10 bar  40      same bands (kappa is a gas property: same for both Ps)
+  h2o_1bar_AD_sp   1 bar   40      grey control: one SW + one LW band (H2O_scatter_3d kappas), with
+                                   everything else as h2o_1bar_MB (adding/dda, DT_ATMOS_MB, SPONGE_MB)
+  h2o_10bar_AD_sp  10 bar  40      same at 10 bar
 
 The band set (BANDS['joint_lw3'], = src/.../tests/re_column_joint_lw3.nml):
   1D radiative equilibrium with the real module at L40 vs AGNI: 1 bar 19 K rms, 10 bar 26 K,
@@ -91,13 +94,16 @@ BANDS = {
         lw_abs_a_band=[8.9523e-06, 4.3947e-04, 8.5512e-02]),
 }
 
-# name: (Ps [bar], num_levels, band set)
+# name: (Ps [bar], num_levels, band set; None = grey control, one band each)
 RUNS = {
-    'h2o_1bar_MB':  (1,  40, 'joint_lw3'),
-    'h2o_10bar_MB': (10, 40, 'joint_lw3'),
+    'h2o_1bar_MB':     (1,  40, 'joint_lw3'),
+    'h2o_10bar_MB':    (10, 40, 'joint_lw3'),
+    'h2o_1bar_AD_sp':  (1,  40, None),
+    'h2o_10bar_AD_sp': (10, 40, None),
 }
 DEFAULT_RUNS = ['h2o_1bar_MB']
-REFERENCE = {'h2o_1bar_MB': 'h2o_1bar_AD', 'h2o_10bar_MB': 'h2o_10bar_AD'}   # grey, same solvers
+REFERENCE = {'h2o_1bar_MB': 'h2o_1bar_AD_sp', 'h2o_10bar_MB': 'h2o_10bar_AD_sp',   # grey, same everything
+             'h2o_1bar_AD_sp': 'h2o_1bar_AD', 'h2o_10bar_AD_sp': 'h2o_10bar_AD'}    # same, weak sponge
 
 MAX_BANDS = 8                     # MAX_SW_BANDS / MAX_LW_BANDS in two_stream_scatter_rad.F90
 
@@ -132,8 +138,7 @@ def check_code(code_dir):
 def build(name):
     """H2O_scatter_3d scatter namelist at this Ps / levels, adding / dda, plus the band set."""
     ps_bar, nlev, key = RUNS[name]
-    b = check_bands(key)
-    kth, kv, _ = R.get_opacities()       # grey fallbacks only: every band overrides them
+    kth, kv, _ = R.get_opacities()       # band runs: grey fallbacks only (every band overrides them)
     rad_mod, flag, rad = R.rad_namelist('scatter', ps_bar, kth, kv)
     nml = {**R.base_namelist(ps_bar, nlev), **copy.deepcopy(rad)}
     nml['idealized_moist_phys_nml'][flag] = True
@@ -142,6 +147,9 @@ def build(name):
     sr = nml['two_stream_scatter_rad_nml']
     sr['sw_solver'] = 'adding'
     sr['lw_solver'] = 'dda'
+    if key is None:                       # grey control
+        return rad_mod, nml
+    b = check_bands(key)
     sr['n_sw_bands'] = len(b['sw_band_frac'])
     sr['sw_band_frac'] = list(b['sw_band_frac'])
     sr['sw_abs_a_band'] = list(b['sw_abs_a_band'])
@@ -153,6 +161,8 @@ def build(name):
 
 def make_diag(rad_mod, name):
     diag = R.make_diag(rad_mod)
+    if RUNS[name][2] is None:
+        return diag
     b = BANDS[RUNS[name][2]]
     for k in range(1, len(b['sw_band_frac']) + 1):
         for f in ('swdn_sfc_b', 'tdt_solar_b'):
@@ -165,10 +175,14 @@ def make_diag(rad_mod, name):
 
 def preflight(name):
     ps_bar, nlev, key = RUNS[name]
-    b = check_bands(key)
     ps = ps_bar * 1e5
     db = np.diff(R.sigma_half(nlev, **R.GRID))
-    lines = [f'  {name:14s} {ps_bar:>3} bar L{nlev}  adding/dda  bands {key}  (grey reference: {REFERENCE[name]})']
+    if key is None:
+        kth, kv, _ = R.get_opacities()
+        return (f'  {name:15s} {ps_bar:>3} bar L{nlev}  adding/dda  grey: kappa_th {kth:.4e}, kappa_v {kv:.4e}  '
+                f'(compare: {REFERENCE[name]})')
+    b = check_bands(key)
+    lines = [f'  {name:15s} {ps_bar:>3} bar L{nlev}  adding/dda  bands {key}  (grey control: {REFERENCE[name]})']
     for f, k in zip(b['sw_band_frac'], b['sw_abs_a_band']):
         p1 = R.GRAV / k if k > 0 else np.inf          # 1/e depth of the direct beam at mu = 1
         lines.append(f'      SW share {f:.4f}  kappa {k:.3e}  1/e at mu=1: '
