@@ -175,6 +175,16 @@
 !!    (adding solver only), so gas scattering (Rayleigh) keeps       !!
 !!    g_asym = 0 beside a forward-scattering slab. Default runs are  !!
 !!    bit-identical to v1.12.1.                                      !!
+!!  - v1.13: multi-band SW (n_sw_bands > 1, adding solver only).     !!
+!!    Band b gets sw_band_frac(b) of the insolation and its own gas  !!
+!!    absorption (sw_abs_a_band), Rayleigh (sw_sca_a_band), test     !!
+!!    cloud and condensate-cloud optics (cld_*_sw_band, or optics-   !!
+!!    table rows sw1..sw8). The adding solver runs once per band and !!
+!!    the fluxes are summed, so heating, surface and TOA fluxes and  !!
+!!    all existing diagnostics see the band totals. Cloud flags and  !!
+!!    condensible mass are band-independent. Per-band diagnostics    !!
+!!    swup_toa_b<k>, swdn_sfc_b<k>, flux_sw_down_b<k>,               !!
+!!    tdt_solar_b<k>. n_sw_bands = 1 (default) runs the v1.12 code.  !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -316,6 +326,29 @@ real    :: test_cld_ssa_lw  = 0.5
 ! v1.12.2: SW test-cloud asymmetry factor; <= -1 (default) means g_asym (v1.7 behaviour)
 real    :: test_cld_g_sw    = -2.0
 
+! v1.13: multi-band SW (adding solver only). Per-band inputs; a negative value (g: <= -1)
+! means "use the single-band value" (sw_abs_a, sw_sca_a, test_cld_*_sw, and for the
+! condensate cloud the optics-table row sw<b> if present, else cld_Q_sw_eff/cld_ssa_sw/cld_g_sw).
+integer, parameter :: MAX_SW_BANDS = 8
+integer :: n_sw_bands = 1
+real    :: sw_band_frac(MAX_SW_BANDS)         = -1.0   ! share of the insolation in each band (sum = 1)
+real    :: sw_abs_a_band(MAX_SW_BANDS)        = -1.0   ! grey gas absorption per band [m2/kg]
+real    :: sw_sca_a_band(MAX_SW_BANDS)        = -1.0   ! gas (Rayleigh) scattering per band [m2/kg]
+real    :: test_cld_tau_sw_band(MAX_SW_BANDS) = -1.0
+real    :: test_cld_ssa_sw_band(MAX_SW_BANDS) = -1.0
+real    :: test_cld_g_sw_band(MAX_SW_BANDS)   = -2.0
+real    :: cld_Q_sw_band(MAX_SW_BANDS)        = -1.0
+real    :: cld_ssa_sw_band(MAX_SW_BANDS)      = -1.0
+real    :: cld_g_sw_band(MAX_SW_BANDS)        = -2.0
+! resolved per-band values (init) and optics-table band rows (read_cld_optics_table)
+real    :: bsw_abs_a(MAX_SW_BANDS), bsw_sca_a(MAX_SW_BANDS)
+real    :: btest_tau(MAX_SW_BANDS), btest_ssa(MAX_SW_BANDS), btest_g(MAX_SW_BANDS)
+real    :: bcld_Q(MAX_SW_BANDS), bcld_ssa(MAX_SW_BANDS), bcld_g(MAX_SW_BANDS)
+logical :: tab_sw_found(MAX_SW_BANDS) = .false.
+real    :: tab_Q_sw(MAX_SW_BANDS), tab_ssa_sw(MAX_SW_BANDS), tab_g_sw(MAX_SW_BANDS), tab_lam_sw(MAX_SW_BANDS)
+integer :: id_swup_toa_b(MAX_SW_BANDS) = 0, id_swdn_sfc_b(MAX_SW_BANDS) = 0
+integer :: id_flux_sw_down_b(MAX_SW_BANDS) = 0, id_tdt_solar_b(MAX_SW_BANDS) = 0
+
 ! ---------------------------------------------------------------------------------
 ! v1.8: condensate cloud scheme, ported from two_stream_gray_rad (same names and
 ! defaults; default condensation curve = MgSiO3, Roman & Rauscher 2019)
@@ -438,7 +471,10 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            do_cld_lw_opacity, do_cld_sw_opacity, cld_x_gas, cld_mu_gas, &
            cld_Q_lw_eff, cld_Q_sw_eff, cld_f_cond, cld_r_part, cld_rho_part, &
            cld_ssa_sw, cld_ssa_lw, cld_g_sw, cld_g_lw, &
-           cld_optics_file, cld_optics_rtol, cld_species_file, cld_optics_species
+           cld_optics_file, cld_optics_rtol, cld_species_file, cld_optics_species, &
+           n_sw_bands, sw_band_frac, sw_abs_a_band, sw_sca_a_band, &
+           test_cld_tau_sw_band, test_cld_ssa_sw_band, test_cld_g_sw_band, &
+           cld_Q_sw_band, cld_ssa_sw_band, cld_g_sw_band
 
 
 !==================================================================================
@@ -505,6 +541,7 @@ call astronomy_init
 ! (which then apply to the table values). The species table also sets cld_rho_part and
 ! cld_mu_gas, which the optics table does not.
 if (len_trim(cld_species_file) > 0) call read_cld_species_table()
+tab_sw_found = .false.
 if (len_trim(cld_optics_file) > 0) call read_cld_optics_table()
 
 if (do_closein .and. .not. do_tl) then
@@ -684,6 +721,8 @@ elseif (uppercase(trim(sw_optical_depth)) == 'GENERIC') then
 else
   call error_mesg('two_stream_scatter_rad','"'//trim(sw_optical_depth)//'"'//' is not a valid sw parametrisation.', FATAL)
 endif
+
+call setup_sw_bands()
 
 initialized = .true.
 
@@ -894,6 +933,8 @@ endif
                trim(cld_species)//' cloud SW extinction optical depth per layer', &
                'none', missing_value=missing_value            )
 
+    call register_sw_band_diags(axes, Time)
+
 return
 end subroutine two_stream_scatter_rad_init
 
@@ -926,6 +967,10 @@ real, dimension(size(q,3))   :: g_col                        ! v1.7 solvers: per
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: gsca      ! v1.8: sum of g_i * sca_i (per-layer g numerator)
 logical :: use_g_lay                                         ! v1.8: per-layer g needed in this band
 logical :: test_g_sw                                         ! v1.12.2: SW test cloud with its own g
+integer :: b                                                 ! v1.13: SW band index
+real, dimension(size(q,1),size(q,2),size(q,3))   :: tau_sw_b             ! v1.13: band cloud tau
+real, dimension(size(q,1),size(q,2),size(q,3)+1) :: bdir, bdn, bup       ! v1.13: band fluxes
+real, dimension(size(q,1),size(q,2),size(q,3))   :: tdt_b                ! v1.13: band heating
 real, dimension(size(q,3))   :: b_top_col, b_bot_col         ! v1.7 LW: B = sigma T^4/pi at layer top and bottom
 
 ! close-in insolation
@@ -1083,6 +1128,52 @@ case(sw_TRANSPARENT)
   enddo 
 
 case(sw_GENERIC)
+  if (n_sw_bands > 1) then
+  ! v1.13: multi-band SW. Band b gets sw_band_frac(b) of the insolation and its own gas
+  ! absorption, gas (Rayleigh) scattering, test-cloud and condensate-cloud optics; the
+  ! adding solver runs once per band and the band fluxes are summed into sw_down_direct,
+  ! sw_down and sw_up, so everything downstream sees only the totals. Gas scatters with
+  ! g_asym; the clouds with their own g through the per-layer g path (layer_g).
+  do b = 1, n_sw_bands
+    sw_scatter_coeff = bsw_sca_a(b) + sw_sca_b * q
+    sw_abs_coeff     = bsw_abs_a(b) + sw_abs_b * q
+    gsca = g_asym * sw_scatter_coeff
+    if (do_test_cloud) then
+      call add_test_cloud(p_half, btest_tau(b), btest_ssa(b), sw_abs_coeff, sw_scatter_coeff)
+      call add_test_cloud_g(p_half, btest_tau(b), btest_ssa(b), btest_g(b), gsca)
+    endif
+    if (do_cld_sw_opacity) then
+      tau_sw_b = bcld_Q(b) * (3.0*cld_f_cond/(4.0*cld_r_part*cld_rho_part)) * mgas_cld
+      call add_cloud_optics(p_half, tau_sw_b, bcld_ssa(b), bcld_g(b), sw_abs_coeff, sw_scatter_coeff, gsca)
+    endif
+    ext_tmp = sw_abs_coeff + sw_scatter_coeff
+    sw_ss_albedo = 0.0
+    where (ext_tmp .ne. 0.0) sw_ss_albedo = sw_scatter_coeff / ext_tmp
+    sw_del_tau = 1 / grav * ext_tmp * (p_half(:,:,1:n) - p_half(:,:,2:n+1))   ! negative
+    do i = 1, (ie-is+1)
+      do j = 1, (je-js+1)
+        call layer_g(gsca(i,j,:), sw_scatter_coeff(i,j,:), g_col)
+        call sw_adding_col(n, -sw_del_tau(i,j,:), sw_ss_albedo(i,j,:), g_col, coszen(i,j), &
+                           sw_band_frac(b)*insolation(i,j), albedo(i,j), bdir(i,j,:), bdn(i,j,:), bup(i,j,:))
+        where (bdir(i,j,:) < 1.e-20*insolation(i,j)) bdir(i,j,:) = 0.0
+      enddo
+    enddo
+    sw_down_direct = sw_down_direct + bdir
+    sw_down        = sw_down + bdn
+    sw_up          = sw_up + bup
+    if (id_swup_toa_b(b) > 0) used = send_data(id_swup_toa_b(b), bup(:,:,1), Time_diag)
+    if (id_swdn_sfc_b(b) > 0) used = send_data(id_swdn_sfc_b(b), &
+                                               (bdir(:,:,n+1) + bdn(:,:,n+1))*(1. - albedo), Time_diag)
+    if (id_flux_sw_down_b(b) > 0) used = send_data(id_flux_sw_down_b(b), bdir + bdn, Time_diag)
+    if (id_tdt_solar_b(b) > 0) then
+      do k = 1, n
+        tdt_b(:,:,k) = ((bup(:,:,k+1) - bdn(:,:,k+1) - bdir(:,:,k+1)) - (bup(:,:,k) - bdn(:,:,k) - bdir(:,:,k))) &
+                       * grav/(cp_air*(p_half(:,:,k+1) - p_half(:,:,k)))
+      enddo
+      used = send_data(id_tdt_solar_b(b), tdt_b, Time_diag)
+    endif
+  enddo
+  else  ! one SW band (v1.12 code, unchanged)
   ! Absorption and scattering in shortwave applied to both the upward and 
   ! downward beams. Total SW flux is made up of three components: a downward 
   ! direct component, and upward and downward diffuse components. Direct 
@@ -1216,6 +1307,7 @@ case(sw_GENERIC)
     enddo
   enddo
   endif ! sw_solver_flag
+  endif ! n_sw_bands (v1.13)
 
 end select
 
@@ -2165,7 +2257,7 @@ character(len=512) :: line
 character(len=64)  :: sp, band
 real    :: r_um, lam, q, w, g, r_want, radii(nmax_r)
 real    :: lam_b(2), q_b(2), w_b(2), g_b(2)
-integer :: u, io, nline, ib, nfound(2), nr, i
+integer :: u, io, nline, ib, nfound(2), nr, i, kb, io2
 character(len=1024) :: msg
 character(len=16) :: rtxt
 character(len=64) :: osp            ! species label looked up in the optics table
@@ -2173,6 +2265,7 @@ character(len=64) :: osp            ! species label looked up in the optics tabl
 osp = cld_optics_species
 if (len_trim(osp) == 0) osp = cld_species
 r_want = cld_r_part * 1.0e6
+tab_sw_found = .false.                      ! v1.13: band rows sw1..sw8 of this read only
 nfound = 0; nr = 0; nline = 0
 open(newunit=u, file=trim(cld_optics_file), status='old', action='read', iostat=io)
 if (io /= 0) call error_mesg('two_stream_scatter_rad', 'cannot open cld_optics_file "'// &
@@ -2201,9 +2294,25 @@ do
   case ('SW'); ib = 1
   case ('LW'); ib = 2
   case default
-    write(msg, '(a,i0,a)') 'cld_optics_file "'//trim(cld_optics_file)//'", line ', nline, &
-         ': band must be sw or lw, got "'//trim(band)//'"'
-    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+    ! v1.13: band rows sw1..sw8 for the multi-band SW
+    kb = 0
+    if (len_trim(band) >= 3) then
+      if (uppercase(band(1:2)) == 'SW') then
+        read(band(3:len_trim(band)), *, iostat=io2) kb
+        if (io2 /= 0) kb = 0
+      endif
+    endif
+    if (kb < 1 .or. kb > MAX_SW_BANDS) then
+      write(msg, '(a,i0,a,i0,a)') 'cld_optics_file "'//trim(cld_optics_file)//'", line ', nline, &
+           ': band must be sw, lw or sw1..sw', MAX_SW_BANDS, ', got "'//trim(band)//'"'
+      call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+    endif
+    if (tab_sw_found(kb)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
+        trim(cld_optics_file)//'" has more than one '//trim(band)//' row for '//trim(osp)// &
+        ' at this radius', FATAL)
+    tab_sw_found(kb) = .true.
+    tab_lam_sw(kb) = lam; tab_Q_sw(kb) = q; tab_ssa_sw(kb) = w; tab_g_sw(kb) = g
+    cycle
   end select
   nfound(ib) = nfound(ib) + 1
   lam_b(ib) = lam; q_b(ib) = q; w_b(ib) = w; g_b(ib) = g
@@ -2243,6 +2352,92 @@ endif
 
 end subroutine read_cld_optics_table
 
+
+
+! ==================================================================================
+! v1.13: multi-band SW setup and diagnostics
+! ==================================================================================
+subroutine setup_sw_bands()
+! Checks the band namelist and resolves the per-band values (bsw_*, btest_*, bcld_*).
+integer :: k
+logical :: from_tab, fallback
+character(len=256) :: msg
+if (n_sw_bands < 1 .or. n_sw_bands > MAX_SW_BANDS) then
+  write(msg, '(a,i0)') 'n_sw_bands must lie in 1..', MAX_SW_BANDS
+  call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+endif
+if (n_sw_bands > 1) then
+  if (sw_flag /= sw_GENERIC) call error_mesg('two_stream_scatter_rad', &
+      'n_sw_bands > 1 needs sw_optical_depth = "generic".', FATAL)
+  if (sw_solver_flag /= SOLVER_ADDING) call error_mesg('two_stream_scatter_rad', &
+      'n_sw_bands > 1 needs sw_solver = "adding".', FATAL)
+  if (any(sw_band_frac(1:n_sw_bands) < 0.0)) call error_mesg('two_stream_scatter_rad', &
+      'n_sw_bands > 1: set sw_band_frac (>= 0) for every band.', FATAL)
+  if (abs(sum(sw_band_frac(1:n_sw_bands)) - 1.0) > 1.0e-6) call error_mesg('two_stream_scatter_rad', &
+      'sw_band_frac(1:n_sw_bands) must sum to 1.', FATAL)
+endif
+fallback = .false.
+do k = 1, n_sw_bands
+  bsw_abs_a(k) = sw_abs_a;        if (sw_abs_a_band(k) >= 0.0)        bsw_abs_a(k) = sw_abs_a_band(k)
+  bsw_sca_a(k) = sw_sca_a;        if (sw_sca_a_band(k) >= 0.0)        bsw_sca_a(k) = sw_sca_a_band(k)
+  btest_tau(k) = test_cld_tau_sw; if (test_cld_tau_sw_band(k) >= 0.0) btest_tau(k) = test_cld_tau_sw_band(k)
+  btest_ssa(k) = test_cld_ssa_sw; if (test_cld_ssa_sw_band(k) >= 0.0) btest_ssa(k) = test_cld_ssa_sw_band(k)
+  if (test_cld_g_sw_band(k) > -1.0) then
+    btest_g(k) = test_cld_g_sw_band(k)
+  elseif (test_cld_g_sw > -1.0) then
+    btest_g(k) = test_cld_g_sw
+  else
+    btest_g(k) = g_asym
+  endif
+  from_tab = tab_sw_found(k)
+  bcld_Q(k)   = cld_Q_sw_eff; if (from_tab) bcld_Q(k)   = tab_Q_sw(k)
+  bcld_ssa(k) = cld_ssa_sw;   if (from_tab) bcld_ssa(k) = tab_ssa_sw(k)
+  bcld_g(k)   = cld_g_sw;     if (from_tab) bcld_g(k)   = tab_g_sw(k)
+  if (cld_Q_sw_band(k)   >= 0.0)  bcld_Q(k)   = cld_Q_sw_band(k)
+  if (cld_ssa_sw_band(k) >= 0.0)  bcld_ssa(k) = cld_ssa_sw_band(k)
+  if (cld_g_sw_band(k)   > -1.0)  bcld_g(k)   = cld_g_sw_band(k)
+  if (.not. from_tab .and. (cld_Q_sw_band(k) < 0.0 .or. cld_ssa_sw_band(k) < 0.0 .or. cld_g_sw_band(k) <= -1.0)) &
+    fallback = .true.
+  if (bsw_abs_a(k) < 0.0 .or. bsw_sca_a(k) < 0.0 .or. bcld_Q(k) < 0.0) call error_mesg('two_stream_scatter_rad', &
+      'SW band absorption, scattering and cloud Q must be non-negative.', FATAL)
+  if (btest_ssa(k) > 1.0 .or. bcld_ssa(k) < 0.0 .or. bcld_ssa(k) > 1.0) call error_mesg('two_stream_scatter_rad', &
+      'SW band single-scattering albedos must lie in [0, 1].', FATAL)
+  if (btest_g(k) <= -1.0 .or. btest_g(k) >= 1.0 .or. bcld_g(k) <= -1.0 .or. bcld_g(k) >= 1.0) &
+    call error_mesg('two_stream_scatter_rad', 'SW band asymmetry factors must lie in (-1, 1).', FATAL)
+enddo
+if (n_sw_bands > 1 .and. mpp_pe() == 0) then
+  write(*,'(a,i0,a)') ' two_stream_scatter_rad: ', n_sw_bands, ' SW bands (adding solver)'
+  write(*,'(a)') ' two_stream_scatter_rad:   band  frac      sw_abs_a    sw_sca_a    cld_Q     cld_ssa   cld_g'
+  do k = 1, n_sw_bands
+    write(*,'(a,i5,f8.4,2es12.4,3f10.5)') ' two_stream_scatter_rad: ', k, sw_band_frac(k), bsw_abs_a(k), &
+         bsw_sca_a(k), bcld_Q(k), bcld_ssa(k), bcld_g(k)
+  enddo
+endif
+if (n_sw_bands > 1 .and. do_cld_sw_opacity .and. fallback) call error_mesg('two_stream_scatter_rad', &
+    'some SW bands have no cld_*_sw_band value or optics-table row sw<k>: they use the single-band '// &
+    'cloud optics (cld_Q_sw_eff, cld_ssa_sw, cld_g_sw).', NOTE)
+end subroutine setup_sw_bands
+
+! ==================================================================================
+
+subroutine register_sw_band_diags(axes, Time)
+integer, intent(in), dimension(4) :: axes
+type(time_type), intent(in)       :: Time
+integer :: k
+character(len=8) :: kt
+if (n_sw_bands <= 1) return
+do k = 1, n_sw_bands
+  write(kt, '(i0)') k
+  id_swup_toa_b(k) = register_diag_field(mod_name, 'swup_toa_b'//trim(kt), axes(1:2), Time, &
+       'SW flux up at TOA, band '//trim(kt), 'W/m^2', missing_value=missing_value)
+  id_swdn_sfc_b(k) = register_diag_field(mod_name, 'swdn_sfc_b'//trim(kt), axes(1:2), Time, &
+       'Net SW absorbed at the surface, band '//trim(kt), 'W/m^2', missing_value=missing_value)
+  id_flux_sw_down_b(k) = register_diag_field(mod_name, 'flux_sw_down_b'//trim(kt), (/axes(1), axes(2), axes(4)/), &
+       Time, 'SW flux down (direct + diffuse), band '//trim(kt), 'W/m^2', missing_value=missing_value)
+  id_tdt_solar_b(k) = register_diag_field(mod_name, 'tdt_solar_b'//trim(kt), axes(1:3), Time, &
+       'Temperature tendency due to SW band '//trim(kt), 'K/s', missing_value=missing_value)
+enddo
+end subroutine register_sw_band_diags
 
 ! ==================================================================================
 ! v1.12: condensate species from a table

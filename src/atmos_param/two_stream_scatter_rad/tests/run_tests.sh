@@ -10,6 +10,9 @@
 #                     bit for bit, and every malformed-table case stops with FATAL
 #   test_cld_species : v1.12 condensate-species table (cld_species_file): table = namelist
 #                      values bit for bit, Tcond from the table row, FATAL cases
+#   test_sw_bands : v1.13 multi-band SW: n_sw_bands = 1 unchanged, identical bands = one band,
+#                   different bands = sum of one-band runs, table rows sw1..sw8, per-band energy
+#                   closure, FATAL cases
 set -e
 set -o pipefail       # a FAIL inside './test | grep' stops the script
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +25,7 @@ gfortran $F "$SRC/tests/drive_column.f90" two_stream_scatter_rad.o scatter_rt_so
 gfortran $F "$SRC/tests/test_cold_trap.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cold_trap
 gfortran $F "$SRC/tests/test_cld_optics.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_optics
 gfortran $F "$SRC/tests/test_cld_species.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_species
+gfortran $F "$SRC/tests/test_sw_bands.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_sw_bands
 ./test_solvers
 ./drive_column | grep -E "^===|^   (solver|centred|adding|dda|toon89) "
 ./test_cold_trap | grep -v "two_stream_scatter_rad:"
@@ -35,6 +39,12 @@ done
 for c in missing_sp dup badline nofile; do
   set +e; out=$(./test_cld_species $c 2>&1); st=$?; set -e
   if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'cld_species_file.*\|cannot open.*')"
+  else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
+done
+./test_sw_bands | grep -v "two_stream_scatter_rad:"
+for c in sum centred nbands nofrac badband; do
+  set +e; out=$(./test_sw_bands $c 2>&1); st=$?; set -e
+  if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'n_sw_bands.*\|sw_band_frac.*\|band must.*')"
   else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
 done
 echo "build dir: $B"
