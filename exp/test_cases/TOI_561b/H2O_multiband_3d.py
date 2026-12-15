@@ -31,6 +31,16 @@ Isca applies the physics tendency explicitly over the leapfrog step 2 dt, which 
 dt > ~tau_rad. 2 s leaves some margin; with 5 s expect the top levels to blow up within a segment.
 Total cost vs the grey AD runs: ~3.5 x 2.5 ~ 9x.
 
+Sponge (SPONGE_MB): debug runs (Dec 15) with the H2O_scatter_3d sponge (Rayleigh drag 0.5 day above
+260 Pa x Ps) spun the top two levels (0.03-0.13 hPa) up at ~0.5 m/s2 to 10-15 km/s within ~300 min,
+identically at dt 1 and 2 s: the thick LW band + NIR SW band give a ~550 K / ~2600 K night/day
+contrast there within minutes, and 0.5-day drag only limits winds at ~20 km/s. At these levels
+tau_rad (seconds) << advective time (R/U ~ 900 s at 10 km/s), so drag barely changes T there.
+Default here: 0.03-day drag (~2600 s; limits u ~ 1.3 km/s at 0.5 m/s2) above 1000 Pa (10 hPa), with
+Isca's (1 - p/p_bottom)^2 profile: full strength at the top, 0.76 at 1.3 hPa (the thick band's
+tau = 1 level), 0.25 at 5 hPa. --trayfric / --spb override for tests; the grey h2o_*_AD reference
+keeps the weak sponge, so compare with that in mind (or run it with the same sponge).
+
 Code: the bands need the multiband_sw branch. CODE_DIR (default: $ISCA_MB_CODE, else $GFDL_BASE)
 is compiled into its own codebase folder (Isca names it after the source path), so pointing it at a
 separate checkout does not touch the executables of runs using $GFDL_BASE. The script stops if
@@ -45,6 +55,8 @@ Usage
   python H2O_multiband_3d.py --debug 600 --dt 1 h2o_1bar_MB  # 600 model-min fresh run in <name>_debug_dt1,
                                                              # snapshots every minute (atmos_debug.nc)
   python H2O_multiband_3d.py --report --dt 1 h2o_1bar_MB     # summary of that debug run (no Isca)
+  python H2O_multiband_3d.py --debug 600 --trayfric 0.5 --spb 260 h2o_1bar_MB  # sponge override (days, Pa);
+                                                             # the debug run name includes the sponge
 Do not change or pull CODE_DIR while runs are going (each segment copies the executable).
 """
 
@@ -64,6 +76,7 @@ import H2O_scatter_3d as R
 # ----------------------------------------------------------------------------
 N_RUNS = 15                       # segments of R.MINUTES_PER_RUN (4000 min) -> ~42 days; extend later
 DT_ATMOS_MB = 2                   # s; see 'Timestep' above (H2O_scatter_3d uses 5 s)
+SPONGE_MB = dict(trayfric=-0.03, sponge_pbottom=1000.)   # days (< 0), Pa; see 'Sponge' above
 CODE_DIR = os.environ.get('ISCA_MB_CODE') or os.environ.get('GFDL_BASE')
 
 # Band sets [kappa in m2/kg at the planet's g; shares sum to 1]
@@ -125,6 +138,7 @@ def build(name):
     nml = {**R.base_namelist(ps_bar, nlev), **copy.deepcopy(rad)}
     nml['idealized_moist_phys_nml'][flag] = True
     nml['main_nml']['dt_atmos'] = DT_ATMOS_MB
+    nml['damping_driver_nml'].update(SPONGE_MB)
     sr = nml['two_stream_scatter_rad_nml']
     sr['sw_solver'] = 'adding'
     sr['lw_solver'] = 'dda'
@@ -203,8 +217,12 @@ DEBUG_FIELDS_DYN = ['ps', 'temp', 'ucomp', 'vcomp']
 DEBUG_FIELDS_RAD = ['olr', 'tdt_rad', 'tdt_solar', 'swdn_sfc']
 
 
+def sponge_tag():
+    return f"_sp{abs(SPONGE_MB['trayfric']):g}d{SPONGE_MB['sponge_pbottom']:g}Pa"
+
+
 def debug_name(name, dt):
-    return f'{exp_name(name)}_debug_dt{dt:g}'
+    return f'{exp_name(name)}_debug_dt{dt:g}{sponge_tag()}'
 
 
 def debug_one(name, minutes, dt):
@@ -279,6 +297,11 @@ if __name__ == '__main__':
     if '--debug' in sys.argv:
         dmin = int(sys.argv[sys.argv.index('--debug') + 1])
         args = [a for a in args if a != str(dmin)]
+    for flag, key in (('--trayfric', 'trayfric'), ('--spb', 'sponge_pbottom')):
+        if flag in sys.argv:
+            val = sys.argv[sys.argv.index(flag) + 1]
+            SPONGE_MB[key] = -abs(float(val)) if key == 'trayfric' else float(val)
+            args = [a for a in args if a != val]
     if '--dt' in sys.argv:
         dt_arg = sys.argv[sys.argv.index('--dt') + 1]
         dt = float(dt_arg)
@@ -303,7 +326,7 @@ if __name__ == '__main__':
 
     print(f'code: {CODE_DIR}')
     print(f'{N_RUNS} segments x {R.MINUTES_PER_RUN} min = {N_RUNS*R.MINUTES_PER_RUN/1440:.0f} days, '
-          f'dt = {DT_ATMOS_MB} s, {R.NCORES} cores per run')
+          f'dt = {DT_ATMOS_MB} s, {R.NCORES} cores per run, sponge {SPONGE_MB}')
     print('preflight:')
     for n in names:
         print(preflight(n))
