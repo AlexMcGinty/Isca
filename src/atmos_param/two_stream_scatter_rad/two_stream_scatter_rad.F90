@@ -185,6 +185,13 @@
 !!    condensible mass are band-independent. Per-band diagnostics    !!
 !!    swup_toa_b<k>, swdn_sfc_b<k>, flux_sw_down_b<k>,               !!
 !!    tdt_solar_b<k>. n_sw_bands = 1 (default) runs the v1.12 code.  !!
+!!  - v1.14: multi-band LW, "picket fence" (n_lw_bands > 1, DDA or   !!
+!!    Toon89 only). Band b emits lw_band_frac(b) of pi B(T) (fixed   !!
+!!    Planck shares, Parmentier & Guillot 2014) and has its own gas  !!
+!!    absorption (lw_abs_a_band), scattering, test cloud and cloud   !!
+!!    optics (cld_*_lw_band, or optics-table rows lw1..lw8). Fluxes  !!
+!!    are summed. Diagnostics olr_b<k>, lwdn_sfc_b<k>, tdt_lw_b<k>.  !!
+!!    n_lw_bands = 1 (default) runs the v1.13 code.                  !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -349,6 +356,24 @@ real    :: tab_Q_sw(MAX_SW_BANDS), tab_ssa_sw(MAX_SW_BANDS), tab_g_sw(MAX_SW_BAN
 integer :: id_swup_toa_b(MAX_SW_BANDS) = 0, id_swdn_sfc_b(MAX_SW_BANDS) = 0
 integer :: id_flux_sw_down_b(MAX_SW_BANDS) = 0, id_tdt_solar_b(MAX_SW_BANDS) = 0
 
+! v1.14: multi-band ("picket fence") LW, DDA/Toon89 only. lw_band_frac(b) is the fixed share of
+! pi B(T) emitted in band b (sum = 1). Unset values (< 0; g <= -1) use the single-band ones.
+integer, parameter :: MAX_LW_BANDS = 8
+integer :: n_lw_bands = 1
+real    :: lw_band_frac(MAX_LW_BANDS)         = -1.0
+real    :: lw_abs_a_band(MAX_LW_BANDS)        = -1.0
+real    :: lw_sca_a_band(MAX_LW_BANDS)        = -1.0
+real    :: test_cld_tau_lw_band(MAX_LW_BANDS) = -1.0
+real    :: test_cld_ssa_lw_band(MAX_LW_BANDS) = -1.0
+real    :: cld_Q_lw_band(MAX_LW_BANDS)        = -1.0
+real    :: cld_ssa_lw_band(MAX_LW_BANDS)      = -1.0
+real    :: cld_g_lw_band(MAX_LW_BANDS)        = -2.0
+real    :: blw_abs_a(MAX_LW_BANDS), blw_sca_a(MAX_LW_BANDS), blw_test_tau(MAX_LW_BANDS), blw_test_ssa(MAX_LW_BANDS)
+real    :: blw_cld_Q(MAX_LW_BANDS), blw_cld_ssa(MAX_LW_BANDS), blw_cld_g(MAX_LW_BANDS)
+logical :: tab_lw_found(MAX_LW_BANDS) = .false.
+real    :: tab_Q_lw(MAX_LW_BANDS), tab_ssa_lw(MAX_LW_BANDS), tab_g_lw(MAX_LW_BANDS), tab_lam_lw(MAX_LW_BANDS)
+integer :: id_olr_b(MAX_LW_BANDS) = 0, id_lwdn_sfc_b(MAX_LW_BANDS) = 0, id_tdt_lw_b(MAX_LW_BANDS) = 0
+
 ! ---------------------------------------------------------------------------------
 ! v1.8: condensate cloud scheme, ported from two_stream_gray_rad (same names and
 ! defaults; default condensation curve = MgSiO3, Roman & Rauscher 2019)
@@ -474,7 +499,9 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            cld_optics_file, cld_optics_rtol, cld_species_file, cld_optics_species, &
            n_sw_bands, sw_band_frac, sw_abs_a_band, sw_sca_a_band, &
            test_cld_tau_sw_band, test_cld_ssa_sw_band, test_cld_g_sw_band, &
-           cld_Q_sw_band, cld_ssa_sw_band, cld_g_sw_band
+           cld_Q_sw_band, cld_ssa_sw_band, cld_g_sw_band, &
+           n_lw_bands, lw_band_frac, lw_abs_a_band, lw_sca_a_band, &
+           test_cld_tau_lw_band, test_cld_ssa_lw_band, cld_Q_lw_band, cld_ssa_lw_band, cld_g_lw_band
 
 
 !==================================================================================
@@ -541,7 +568,7 @@ call astronomy_init
 ! (which then apply to the table values). The species table also sets cld_rho_part and
 ! cld_mu_gas, which the optics table does not.
 if (len_trim(cld_species_file) > 0) call read_cld_species_table()
-tab_sw_found = .false.
+tab_sw_found = .false.; tab_lw_found = .false.
 if (len_trim(cld_optics_file) > 0) call read_cld_optics_table()
 
 if (do_closein .and. .not. do_tl) then
@@ -723,6 +750,7 @@ else
 endif
 
 call setup_sw_bands()
+call setup_lw_bands()
 
 initialized = .true.
 
@@ -934,6 +962,7 @@ endif
                'none', missing_value=missing_value            )
 
     call register_sw_band_diags(axes, Time)
+    call register_lw_band_diags(axes, Time)
 
 return
 end subroutine two_stream_scatter_rad_init
@@ -1334,6 +1363,53 @@ lw_scatter_coeff = 0.0
 lw_abs_coeff     = 0.0
 lw_ss_albedo     = 0.0
 
+if (n_lw_bands > 1) then
+! v1.14: multi-band ("picket fence") LW. Band b emits lw_band_frac(b) of pi B(T) in the air
+! and at the surface, with its own gas absorption/scattering and cloud optics; DDA or Toon89
+! once per band, fluxes summed into lw_up and lw_down.
+pi_B_surf = stefan * t_surf * t_surf * t_surf * t_surf
+pi_B = stefan * t * t * t * t
+do b = 1, n_lw_bands
+  lw_scatter_coeff = blw_sca_a(b) + lw_sca_b * q
+  lw_abs_coeff     = blw_abs_a(b) + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
+  gsca = g_asym * lw_scatter_coeff
+  if (do_test_cloud) call add_test_cloud(p_half, blw_test_tau(b), blw_test_ssa(b), lw_abs_coeff, lw_scatter_coeff)
+  if (do_test_cloud) call add_test_cloud_g(p_half, blw_test_tau(b), blw_test_ssa(b), g_asym, gsca)
+  if (do_cld_lw_opacity) then
+    tau_sw_b = blw_cld_Q(b) * (3.0*cld_f_cond/(4.0*cld_r_part*cld_rho_part)) * mgas_cld
+    call add_cloud_optics(p_half, tau_sw_b, blw_cld_ssa(b), blw_cld_g(b), lw_abs_coeff, lw_scatter_coeff, gsca)
+  endif
+  ext_tmp = lw_abs_coeff + lw_scatter_coeff
+  lw_ss_albedo = 0.0
+  where (ext_tmp .ne. 0.0) lw_ss_albedo = lw_scatter_coeff / ext_tmp
+  lw_del_tau = 1 / grav * ext_tmp * (p_half(:,:,1:n) - p_half(:,:,2:n+1))   ! negative
+  do i = 1, (ie-is+1)
+    do j = 1, (je-js+1)
+      call layer_g(gsca(i,j,:), lw_scatter_coeff(i,j,:), g_col)
+      call layer_source(n, lw_band_frac(b)*pi_B(i,j,:)/pi, b_top_col, b_bot_col)
+      if (lw_solver_flag == SOLVER_TOON89) then
+        call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
+                           lw_band_frac(b)*pi_B_surf(i,j)/pi, bup(i,j,:), bdn(i,j,:))
+      else
+        call lw_dda_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
+                        lw_band_frac(b)*pi_B_surf(i,j)/pi, bup(i,j,:), bdn(i,j,:))
+      endif
+    enddo
+  enddo
+  lw_up   = lw_up + bup
+  lw_down = lw_down + bdn
+  if (id_olr_b(b) > 0) used = send_data(id_olr_b(b), bup(:,:,1), Time_diag)
+  if (id_lwdn_sfc_b(b) > 0) used = send_data(id_lwdn_sfc_b(b), bdn(:,:,n+1), Time_diag)
+  if (id_tdt_lw_b(b) > 0) then
+    do k = 1, n
+      tdt_b(:,:,k) = ((bup(:,:,k+1) - bdn(:,:,k+1)) - (bup(:,:,k) - bdn(:,:,k))) &
+                     * grav/(cp_air*(p_half(:,:,k+1) - p_half(:,:,k)))
+    enddo
+    used = send_data(id_tdt_lw_b(b), tdt_b, Time_diag)
+  endif
+enddo
+else  ! one LW band (v1.13 code, unchanged)
+
 ! Compute optical properties of atmosphere 
 ! Compute scattering coefficient (currently no contribution from carbon_conc, easily added though...)
 lw_scatter_coeff  = lw_sca_a + lw_sca_b * q 
@@ -1423,6 +1499,7 @@ do i = 1, (ie-is+1)
   enddo
 enddo
 endif ! lw_solver_flag
+endif ! n_lw_bands (v1.14)
 
 
 ! =================================================================================
@@ -2266,6 +2343,7 @@ osp = cld_optics_species
 if (len_trim(osp) == 0) osp = cld_species
 r_want = cld_r_part * 1.0e6
 tab_sw_found = .false.                      ! v1.13: band rows sw1..sw8 of this read only
+tab_lw_found = .false.                      ! v1.14: band rows lw1..lw8
 nfound = 0; nr = 0; nline = 0
 open(newunit=u, file=trim(cld_optics_file), status='old', action='read', iostat=io)
 if (io /= 0) call error_mesg('two_stream_scatter_rad', 'cannot open cld_optics_file "'// &
@@ -2297,21 +2375,29 @@ do
     ! v1.13: band rows sw1..sw8 for the multi-band SW
     kb = 0
     if (len_trim(band) >= 3) then
-      if (uppercase(band(1:2)) == 'SW') then
+      if (uppercase(band(1:2)) == 'SW' .or. uppercase(band(1:2)) == 'LW') then
         read(band(3:len_trim(band)), *, iostat=io2) kb
         if (io2 /= 0) kb = 0
       endif
     endif
-    if (kb < 1 .or. kb > MAX_SW_BANDS) then
+    if (kb < 1 .or. kb > min(MAX_SW_BANDS, MAX_LW_BANDS)) then
       write(msg, '(a,i0,a,i0,a)') 'cld_optics_file "'//trim(cld_optics_file)//'", line ', nline, &
-           ': band must be sw, lw or sw1..sw', MAX_SW_BANDS, ', got "'//trim(band)//'"'
+           ': band must be sw, lw, sw1..sw', MAX_SW_BANDS, ' or lw1..lw8, got "'//trim(band)//'"'
       call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
     endif
-    if (tab_sw_found(kb)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
-        trim(cld_optics_file)//'" has more than one '//trim(band)//' row for '//trim(osp)// &
-        ' at this radius', FATAL)
-    tab_sw_found(kb) = .true.
-    tab_lam_sw(kb) = lam; tab_Q_sw(kb) = q; tab_ssa_sw(kb) = w; tab_g_sw(kb) = g
+    if (uppercase(band(1:2)) == 'SW') then
+      if (tab_sw_found(kb)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
+          trim(cld_optics_file)//'" has more than one '//trim(band)//' row for '//trim(osp)// &
+          ' at this radius', FATAL)
+      tab_sw_found(kb) = .true.
+      tab_lam_sw(kb) = lam; tab_Q_sw(kb) = q; tab_ssa_sw(kb) = w; tab_g_sw(kb) = g
+    else
+      if (tab_lw_found(kb)) call error_mesg('two_stream_scatter_rad', 'cld_optics_file "'// &
+          trim(cld_optics_file)//'" has more than one '//trim(band)//' row for '//trim(osp)// &
+          ' at this radius', FATAL)
+      tab_lw_found(kb) = .true.
+      tab_lam_lw(kb) = lam; tab_Q_lw(kb) = q; tab_ssa_lw(kb) = w; tab_g_lw(kb) = g
+    endif
     cycle
   end select
   nfound(ib) = nfound(ib) + 1
@@ -2438,6 +2524,72 @@ do k = 1, n_sw_bands
        'Temperature tendency due to SW band '//trim(kt), 'K/s', missing_value=missing_value)
 enddo
 end subroutine register_sw_band_diags
+
+
+! ==================================================================================
+! v1.14: multi-band ("picket fence") LW setup and diagnostics
+! ==================================================================================
+subroutine setup_lw_bands()
+integer :: k
+character(len=256) :: msg
+if (n_lw_bands < 1 .or. n_lw_bands > MAX_LW_BANDS) then
+  write(msg, '(a,i0)') 'n_lw_bands must lie in 1..', MAX_LW_BANDS
+  call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+endif
+if (n_lw_bands > 1) then
+  if (lw_solver_flag == SOLVER_CENTRED) call error_mesg('two_stream_scatter_rad', &
+      'n_lw_bands > 1 needs lw_solver = "dda" or "toon89".', FATAL)
+  if (any(lw_band_frac(1:n_lw_bands) < 0.0)) call error_mesg('two_stream_scatter_rad', &
+      'n_lw_bands > 1: set lw_band_frac (>= 0) for every band.', FATAL)
+  if (abs(sum(lw_band_frac(1:n_lw_bands)) - 1.0) > 1.0e-6) call error_mesg('two_stream_scatter_rad', &
+      'lw_band_frac(1:n_lw_bands) must sum to 1.', FATAL)
+endif
+do k = 1, n_lw_bands
+  blw_abs_a(k) = lw_abs_a;         if (lw_abs_a_band(k) >= 0.0)        blw_abs_a(k) = lw_abs_a_band(k)
+  blw_sca_a(k) = lw_sca_a;         if (lw_sca_a_band(k) >= 0.0)        blw_sca_a(k) = lw_sca_a_band(k)
+  blw_test_tau(k) = test_cld_tau_lw; if (test_cld_tau_lw_band(k) >= 0.0) blw_test_tau(k) = test_cld_tau_lw_band(k)
+  blw_test_ssa(k) = test_cld_ssa_lw; if (test_cld_ssa_lw_band(k) >= 0.0) blw_test_ssa(k) = test_cld_ssa_lw_band(k)
+  blw_cld_Q(k)   = cld_Q_lw_eff; if (tab_lw_found(k)) blw_cld_Q(k)   = tab_Q_lw(k)
+  blw_cld_ssa(k) = cld_ssa_lw;   if (tab_lw_found(k)) blw_cld_ssa(k) = tab_ssa_lw(k)
+  blw_cld_g(k)   = cld_g_lw;     if (tab_lw_found(k)) blw_cld_g(k)   = tab_g_lw(k)
+  if (cld_Q_lw_band(k)   >= 0.0)  blw_cld_Q(k)   = cld_Q_lw_band(k)
+  if (cld_ssa_lw_band(k) >= 0.0)  blw_cld_ssa(k) = cld_ssa_lw_band(k)
+  if (cld_g_lw_band(k)   > -1.0)  blw_cld_g(k)   = cld_g_lw_band(k)
+  if (blw_abs_a(k) < 0.0 .or. blw_sca_a(k) < 0.0 .or. blw_cld_Q(k) < 0.0) call error_mesg('two_stream_scatter_rad', &
+      'LW band absorption, scattering and cloud Q must be non-negative.', FATAL)
+  if (blw_test_ssa(k) > 1.0 .or. blw_cld_ssa(k) < 0.0 .or. blw_cld_ssa(k) > 1.0) call error_mesg('two_stream_scatter_rad', &
+      'LW band single-scattering albedos must lie in [0, 1].', FATAL)
+  if (blw_cld_g(k) <= -1.0 .or. blw_cld_g(k) >= 1.0) call error_mesg('two_stream_scatter_rad', &
+      'LW band asymmetry factors must lie in (-1, 1).', FATAL)
+enddo
+if (n_lw_bands > 1 .and. mpp_pe() == 0) then
+  write(*,'(a,i0,a)') ' two_stream_scatter_rad: ', n_lw_bands, ' LW bands (picket fence)'
+  write(*,'(a)') ' two_stream_scatter_rad:   band  Planck share  lw_abs_a    lw_sca_a    cld_Q     cld_ssa   cld_g'
+  do k = 1, n_lw_bands
+    write(*,'(a,i5,f12.4,2es12.4,3f10.5)') ' two_stream_scatter_rad: ', k, lw_band_frac(k), blw_abs_a(k), &
+         blw_sca_a(k), blw_cld_Q(k), blw_cld_ssa(k), blw_cld_g(k)
+  enddo
+endif
+end subroutine setup_lw_bands
+
+! ==================================================================================
+
+subroutine register_lw_band_diags(axes, Time)
+integer, intent(in), dimension(4) :: axes
+type(time_type), intent(in)       :: Time
+integer :: k
+character(len=8) :: kt
+if (n_lw_bands <= 1) return
+do k = 1, n_lw_bands
+  write(kt, '(i0)') k
+  id_olr_b(k) = register_diag_field(mod_name, 'olr_b'//trim(kt), axes(1:2), Time, &
+       'Outgoing LW radiation, band '//trim(kt), 'W/m^2', missing_value=missing_value)
+  id_lwdn_sfc_b(k) = register_diag_field(mod_name, 'lwdn_sfc_b'//trim(kt), axes(1:2), Time, &
+       'LW flux down at the surface, band '//trim(kt), 'W/m^2', missing_value=missing_value)
+  id_tdt_lw_b(k) = register_diag_field(mod_name, 'tdt_lw_b'//trim(kt), axes(1:3), Time, &
+       'Temperature tendency due to LW band '//trim(kt), 'K/s', missing_value=missing_value)
+enddo
+end subroutine register_lw_band_diags
 
 ! ==================================================================================
 ! v1.12: condensate species from a table

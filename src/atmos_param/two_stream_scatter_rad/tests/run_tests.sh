@@ -10,6 +10,9 @@
 #                     bit for bit, and every malformed-table case stops with FATAL
 #   test_cld_species : v1.12 condensate-species table (cld_species_file): table = namelist
 #                      values bit for bit, Tcond from the table row, FATAL cases
+#   test_lw_bands : v1.14 multi-band (picket fence) LW: n_lw_bands = 1 unchanged, identical bands =
+#                   one band, two bands = sum of one-band runs with pi B scaled by the share,
+#                   isothermal limit, table rows lw1..lw8, FATAL cases (DDA and Toon89)
 #   test_sw_bands : v1.13 multi-band SW: n_sw_bands = 1 unchanged, identical bands = one band,
 #                   different bands = sum of one-band runs, table rows sw1..sw8, per-band energy
 #                   closure, FATAL cases
@@ -26,6 +29,7 @@ gfortran $F "$SRC/tests/test_cold_trap.f90" two_stream_scatter_rad.o scatter_rt_
 gfortran $F "$SRC/tests/test_cld_optics.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_optics
 gfortran $F "$SRC/tests/test_cld_species.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_cld_species
 gfortran $F "$SRC/tests/test_sw_bands.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_sw_bands
+gfortran $F "$SRC/tests/test_lw_bands.f90" two_stream_scatter_rad.o scatter_rt_solvers.o fms_stubs.o -o test_lw_bands
 ./test_solvers
 ./drive_column | grep -E "^===|^   (solver|centred|adding|dda|toon89) "
 ./test_cold_trap | grep -v "two_stream_scatter_rad:"
@@ -45,6 +49,12 @@ done
 for c in sum centred nbands nofrac badband; do
   set +e; out=$(./test_sw_bands $c 2>&1); st=$?; set -e
   if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'n_sw_bands.*\|sw_band_frac.*\|band must.*')"
+  else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
+done
+./test_lw_bands | grep -v "two_stream_scatter_rad:"
+for c in lwsum lwcentred lwnofrac; do
+  set +e; out=$(./test_lw_bands $c 2>&1); st=$?; set -e
+  if [ $st -eq 2 ]; then echo "PASS  FATAL on $c: $(echo "$out" | grep -m1 -o 'n_lw_bands.*\|lw_band_frac.*')"
   else echo "FAIL  $c: status $st"; echo "$out" | tail -3; exit 1; fi
 done
 echo "build dir: $B"
