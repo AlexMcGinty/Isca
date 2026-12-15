@@ -42,6 +42,9 @@ Usage
   python H2O_multiband_3d.py --timing 30 h2o_1bar_MB # 30 model-min fresh run in <name>_timing
   python H2O_multiband_3d.py                         # DEFAULT_RUNS, N_RUNS segments (resumes)
   python H2O_multiband_3d.py h2o_1bar_MB h2o_10bar_MB --jobs 2
+  python H2O_multiband_3d.py --debug 60 --dt 1 h2o_1bar_MB   # 60 model-min fresh run in <name>_debug_dt1,
+                                                             # snapshots every minute (atmos_debug.nc)
+  python H2O_multiband_3d.py --report --dt 1 h2o_1bar_MB     # summary of that debug run (no Isca)
 Do not change or pull CODE_DIR while runs are going (each segment copies the executable).
 """
 
@@ -196,13 +199,85 @@ def timing_one(name, minutes):
     return f'{name}: {minutes} model min ({minutes*60//DT_ATMOS_MB} steps) in {time.time()-t0:.0f} s wall'
 
 
+DEBUG_FIELDS_DYN = ['ps', 'temp', 'ucomp', 'vcomp']
+DEBUG_FIELDS_RAD = ['olr', 'tdt_rad', 'tdt_solar', 'swdn_sfc']
+
+
+def debug_name(name, dt):
+    return f'{exp_name(name)}_debug_dt{dt:g}'
+
+
+def debug_one(name, minutes, dt):
+    """Fresh-start run with instantaneous snapshots every model minute, to see how and where it
+    goes unstable (top-level 2-dt oscillation = timestep; smooth wind growth = forcing / sponge)."""
+    from isca import DiagTable, Experiment, Namelist
+    rad_mod, nml = build(name)
+    nml['main_nml']['minutes'] = minutes
+    nml['main_nml']['dt_atmos'] = dt
+    diag = DiagTable()
+    diag.add_file('atmos_debug', 1, 'minutes', time_units='minutes')
+    diag.add_field('dynamics', 'bk')
+    diag.add_field('dynamics', 'pk')
+    for f in DEBUG_FIELDS_DYN:
+        diag.add_field('dynamics', f, time_avg=False)
+    diag.add_field('mixed_layer', 't_surf', time_avg=False)
+    for f in DEBUG_FIELDS_RAD:
+        diag.add_field(rad_mod, f, time_avg=False)
+    exp = Experiment(debug_name(name, dt), codebase=CB)
+    exp.clear_rundir()
+    exp.diag_table = diag
+    exp.namelist = Namelist(nml)
+    t0 = time.time()
+    try:
+        exp.run(1, use_restart=False, num_cores=R.NCORES, overwrite_data=True)
+        out = 'finished'
+    except Exception as e:                      # noqa: BLE001
+        out = f'stopped ({e})'
+    return (f'{name} dt = {dt:g} s: {minutes} model min {out} after {time.time()-t0:.0f} s wall; '
+            f'python H2O_multiband_3d.py --report --dt {dt:g} {name}')
+
+
+def report(name, dt):
+    """Per snapshot: max |u|, |v| and their pressure; T range in the top 3 levels and overall;
+    max |tdt_rad|. Reads <GFDL_DATA>/<debug exp>/run0001/atmos_debug.nc."""
+    import netCDF4
+    path = os.path.join(os.environ['GFDL_DATA'], debug_name(name, dt), 'run0001', 'atmos_debug.nc')
+    if not os.path.exists(path):
+        sys.exit(f'{path} not found (run --debug first; a crashed run may leave it in the run dir)')
+    d = netCDF4.Dataset(path)
+    p = np.asarray(d['pfull'][:]) if 'pfull' in d.variables else np.arange(d['temp'].shape[1])
+    t = np.asarray(d['time'][:])
+    print(f'{path}\n  pfull: {p[0]:.3g} .. {p[-1]:.3g} hPa ({p.size} levels)')
+    print(f"{'min':>5s} {'max|u|':>8s} {'p[hPa]':>8s} {'max|v|':>8s} {'T top3 min/max':>16s} "
+          f"{'T min/max':>12s} {'Ts min/max':>12s} {'max|tdt_rad|':>13s} {'@p[hPa]':>8s} {'OLR mean':>10s}")
+    for i in range(t.size):
+        u = np.abs(np.asarray(d['ucomp'][i])); v = np.abs(np.asarray(d['vcomp'][i]))
+        T = np.asarray(d['temp'][i]); Ts = np.asarray(d['t_surf'][i])
+        q = np.abs(np.asarray(d['tdt_rad'][i]))
+        ku = np.unravel_index(np.nanargmax(u), u.shape)[0]
+        kq = np.unravel_index(np.nanargmax(q), q.shape)[0]
+        print(f'{t[i]:5.0f} {np.nanmax(u):8.0f} {p[ku]:8.3g} {np.nanmax(v):8.0f} '
+              f'{np.nanmin(T[:3]):7.0f}/{np.nanmax(T[:3]):<7.0f} {np.nanmin(T):5.0f}/{np.nanmax(T):<5.0f} '
+              f'{np.nanmin(Ts):5.0f}/{np.nanmax(Ts):<5.0f} {np.nanmax(q):11.3g}  {p[kq]:8.3g} '
+              f'{np.nanmean(np.asarray(d["olr"][i])):10.4g}')
+    d.close()
+
+
 CB = None
 
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if not a.startswith('-')]
     dry = '--dry-run' in sys.argv
     force = '--force' in sys.argv
-    jobs, tmin = 1, None
+    jobs, tmin, dmin, dt = 1, None, None, DT_ATMOS_MB
+    if '--debug' in sys.argv:
+        dmin = int(sys.argv[sys.argv.index('--debug') + 1])
+        args = [a for a in args if a != str(dmin)]
+    if '--dt' in sys.argv:
+        dt_arg = sys.argv[sys.argv.index('--dt') + 1]
+        dt = float(dt_arg)
+        dt = int(dt) if dt == int(dt) else dt
+        args = [a for a in args if a != dt_arg]
     if '--timing' in sys.argv:
         tmin = int(sys.argv[sys.argv.index('--timing') + 1])
         args = [a for a in args if a != str(tmin)]
@@ -214,6 +289,11 @@ if __name__ == '__main__':
         if n not in RUNS:
             sys.exit(f'unknown run {n}; choose from {list(RUNS)}')
     assert (R.MINUTES_PER_RUN * 60) % DT_ATMOS_MB == 0
+
+    if '--report' in sys.argv:
+        for n in names:
+            report(n, dt)
+        sys.exit(0)
 
     print(f'code: {CODE_DIR}')
     print(f'{N_RUNS} segments x {R.MINUTES_PER_RUN} min = {N_RUNS*R.MINUTES_PER_RUN/1440:.0f} days, '
@@ -236,6 +316,8 @@ if __name__ == '__main__':
     CB = GreyCodeBase.from_directory(CODE_DIR)
     S.compile_locked(CB, force)
     work = run_one if tmin is None else functools.partial(timing_one, minutes=tmin)
+    if dmin is not None:
+        work = functools.partial(debug_one, minutes=dmin, dt=dt)
     if jobs > 1:
         with mp.Pool(jobs) as pool:
             for out in pool.imap_unordered(work, names):
