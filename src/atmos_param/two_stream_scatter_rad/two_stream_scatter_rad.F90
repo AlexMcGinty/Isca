@@ -170,6 +170,11 @@
 !!  - v1.12.1: cld_optics_species names the optics-table species     !!
 !!    ('' = cld_species), so a species row such as                   !!
 !!    SiO2_steam_IWm2_3000K can use the SiO2 optics rows.            !!
+!!  - v1.12.2: test_cld_g_sw (default -2 = use g_asym) gives the SW  !!
+!!    test cloud its own asymmetry factor via the per-layer g path   !!
+!!    (adding solver only), so gas scattering (Rayleigh) keeps       !!
+!!    g_asym = 0 beside a forward-scattering slab. Default runs are  !!
+!!    bit-identical to v1.12.1.                                      !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -308,6 +313,8 @@ real    :: test_cld_tau_sw  = 0.0
 real    :: test_cld_tau_lw  = 0.0
 real    :: test_cld_ssa_sw  = 0.99
 real    :: test_cld_ssa_lw  = 0.5
+! v1.12.2: SW test-cloud asymmetry factor; <= -1 (default) means g_asym (v1.7 behaviour)
+real    :: test_cld_g_sw    = -2.0
 
 ! ---------------------------------------------------------------------------------
 ! v1.8: condensate cloud scheme, ported from two_stream_gray_rad (same names and
@@ -424,7 +431,7 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            sw_two_stream_closure, lw_two_stream_closure, &
            sw_solver, lw_solver, &
            do_test_cloud, test_cld_p_top, test_cld_p_bot, test_cld_tau_sw, test_cld_tau_lw, &
-           test_cld_ssa_sw, test_cld_ssa_lw, &
+           test_cld_ssa_sw, test_cld_ssa_lw, test_cld_g_sw, &
            cld_species, &
            do_cld_condensation, cld_mh, cld_A, cld_B, cld_p_coeff, cld_mh_coeff, &
            cld_extent, cld_thick_ptop, cld_thin_nscale, cld_vapour, cld_f_sed, &
@@ -572,6 +579,11 @@ if (do_test_cloud) then
     call error_mesg('two_stream_scatter_rad','test_cld_tau_sw/lw must be >= 0.', FATAL)
   if (test_cld_ssa_sw < 0.0 .or. test_cld_ssa_sw > 1.0 .or. test_cld_ssa_lw < 0.0 .or. test_cld_ssa_lw > 1.0) &
     call error_mesg('two_stream_scatter_rad','test_cld_ssa_sw/lw must lie in [0, 1].', FATAL)
+  if (test_cld_g_sw > -1.0) then
+    if (test_cld_g_sw >= 1.0) call error_mesg('two_stream_scatter_rad','test_cld_g_sw must lie in (-1, 1).', FATAL)
+    if (sw_solver_flag == SOLVER_CENTRED) call error_mesg('two_stream_scatter_rad', &
+         'test_cld_g_sw needs sw_solver = "adding" (the centred solver has one g per band).', FATAL)
+  endif
   if (mpp_pe() == 0) write(*,'(a,2f10.1,a,2f9.3,a,2f7.4)') ' two_stream_scatter_rad: test cloud p (Pa) =', &
        test_cld_p_top, test_cld_p_bot, '  tau sw, lw =', test_cld_tau_sw, test_cld_tau_lw, &
        '  ssa sw, lw =', test_cld_ssa_sw, test_cld_ssa_lw
@@ -913,6 +925,7 @@ real :: g_eff, ghat                                          ! delta-scaled g, g
 real, dimension(size(q,3))   :: g_col                        ! v1.7 solvers: per-layer asymmetry factor
 real ,dimension(size(q,1),size(q,2),size(q,3)) :: gsca      ! v1.8: sum of g_i * sca_i (per-layer g numerator)
 logical :: use_g_lay                                         ! v1.8: per-layer g needed in this band
+logical :: test_g_sw                                         ! v1.12.2: SW test cloud with its own g
 real, dimension(size(q,3))   :: b_top_col, b_bot_col         ! v1.7 LW: B = sigma T^4/pi at layer top and bottom
 
 ! close-in insolation
@@ -1093,11 +1106,15 @@ case(sw_GENERIC)
   sw_scatter_coeff  = sw_sca_a + sw_sca_b * q 
   ! Compute absorption coefficient 
   sw_abs_coeff = sw_abs_a + sw_abs_b*q
+  ! v1.12.2: with test_cld_g_sw set, gas scatters with g_asym and the test cloud with test_cld_g_sw
+  test_g_sw = do_test_cloud .and. test_cld_g_sw > -1.0
+  if (test_g_sw) gsca = g_asym * sw_scatter_coeff
   if (do_test_cloud) call add_test_cloud(p_half, test_cld_tau_sw, test_cld_ssa_sw, sw_abs_coeff, sw_scatter_coeff)
+  if (test_g_sw) call add_test_cloud_g(p_half, test_cld_tau_sw, test_cld_ssa_sw, test_cld_g_sw, gsca)
   ! v1.8: condensate cloud, per layer. Gas and test cloud scatter with g_asym, the cloud with cld_g_sw.
-  use_g_lay = do_cld_sw_opacity
-  if (use_g_lay) then
-    gsca = g_asym * sw_scatter_coeff
+  use_g_lay = do_cld_sw_opacity .or. test_g_sw
+  if (do_cld_sw_opacity) then
+    if (.not. test_g_sw) gsca = g_asym * sw_scatter_coeff
     call add_cloud_optics(p_half, tau_sw_cld, cld_ssa_sw, cld_g_sw, sw_abs_coeff, sw_scatter_coeff, gsca)
   endif
   ! Compute single scattering albedo
@@ -1553,6 +1570,24 @@ do k = 1, size(abs_coeff,3)
   abs_coeff(:,:,k) = abs_coeff(:,:,k) + (1.0 - ssa_cld) * ext_add
 enddo
 end subroutine add_test_cloud
+
+! ==================================================================================
+
+subroutine add_test_cloud_g(p_h, tau_cld, ssa_cld, g_cld, gsca)
+! v1.12.2: g_cld * (test-cloud scattering coefficient) added to gsca, with the same
+! layer overlap as add_test_cloud, so layer_g gives the scattering-weighted g.
+real, intent(in), dimension(:,:,:)    :: p_h
+real, intent(in)                      :: tau_cld, ssa_cld, g_cld
+real, intent(inout), dimension(:,:,:) :: gsca
+real, dimension(size(gsca,1),size(gsca,2)) :: ov, ext_add
+integer :: k
+if (tau_cld <= 0.0) return
+do k = 1, size(gsca,3)
+  ov = max(0.0, min(p_h(:,:,k+1), test_cld_p_bot) - max(p_h(:,:,k), test_cld_p_top))
+  ext_add = tau_cld * grav / (test_cld_p_bot - test_cld_p_top) * ov / (p_h(:,:,k+1) - p_h(:,:,k))
+  gsca(:,:,k) = gsca(:,:,k) + g_cld * ssa_cld * ext_add
+enddo
+end subroutine add_test_cloud_g
 
 ! ==================================================================================
 
