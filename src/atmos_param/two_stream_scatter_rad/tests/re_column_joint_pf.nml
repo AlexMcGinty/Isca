@@ -1,0 +1,12 @@
+! Joint picket-fence fit to AGNI no-scattering H2O runs, Ps = 1 and 10 bar, p > 50 Pa
+! (Guillot_fits.ipynb, Dec 2026): rms 118 K vs 330 / 272 K for the single grey bands.
+! f_abs = AGNI toa_heating (instellation 6.515e6 x s0_fact 0.375 x cos 48.19 deg); use mu0 = 0.667.
+&re_column_nml
+ f_abs = 1.6287e6,
+ n_sw_bands = 4,
+ sw_band_frac  = 0.2332, 0.1785, 0.1801, 0.4082,
+ sw_abs_a_band = 9.3481e-07, 3.3197e-05, 5.5445e-04, 4.9107e-02,
+ n_lw_bands = 2,
+ lw_band_frac  = 0.1863, 0.8137,
+ lw_abs_a_band = 4.1423e-05, 4.3298e-02,
+/

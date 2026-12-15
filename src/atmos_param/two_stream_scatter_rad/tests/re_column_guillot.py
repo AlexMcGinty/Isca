@@ -7,9 +7,9 @@ same grey opacities (the 'eddington' closure, a = 3/2, b = 2, no internal heat f
 
 F0 is the absorbed SW flux = the module's insolation. re_column uses the default insolation branch,
 insolation = 0.25 * solar_constant (coszen_fixed only sets the slant path), with solar_constant =
-S_STAR/2, so F0 = S_STAR/8 by default (--F0 overrides). The header's 'OLR/ins' cannot be used: re_column
-hard-codes ins = S_STAR/2 and computes OLR as net TOA flux + ins, so OLR/ins = 1 in any equilibrium. kappa_th, kappa_v (planet units, as passed to re_column), mu0 and
-g must match the re_column call.
+4 f_abs; f_abs = S_STAR/8 by default, or set in an &re_column_nml file (--F0 must then match it).
+The header's 'OLR/ins' is 1 in any equilibrium (no SW is reflected here). kappa_th, kappa_v (planet
+units, as passed to re_column), mu0 and g must match the re_column call.
 
 Usage (in the re_column build directory):
   ./re_column dda     160 10 D.txt 0.5 1.2477e-3 5.1637e-4
