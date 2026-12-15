@@ -42,7 +42,7 @@ Usage
   python H2O_multiband_3d.py --timing 30 h2o_1bar_MB # 30 model-min fresh run in <name>_timing
   python H2O_multiband_3d.py                         # DEFAULT_RUNS, N_RUNS segments (resumes)
   python H2O_multiband_3d.py h2o_1bar_MB h2o_10bar_MB --jobs 2
-  python H2O_multiband_3d.py --debug 60 --dt 1 h2o_1bar_MB   # 60 model-min fresh run in <name>_debug_dt1,
+  python H2O_multiband_3d.py --debug 600 --dt 1 h2o_1bar_MB  # 600 model-min fresh run in <name>_debug_dt1,
                                                              # snapshots every minute (atmos_debug.nc)
   python H2O_multiband_3d.py --report --dt 1 h2o_1bar_MB     # summary of that debug run (no Isca)
 Do not change or pull CODE_DIR while runs are going (each segment copies the executable).
@@ -237,29 +237,35 @@ def debug_one(name, minutes, dt):
             f'python H2O_multiband_3d.py --report --dt {dt:g} {name}')
 
 
-def report(name, dt):
-    """Per snapshot: max |u|, |v| and their pressure; T range in the top 3 levels and overall;
-    max |tdt_rad|. Reads <GFDL_DATA>/<debug exp>/run0001/atmos_debug.nc."""
-    import netCDF4
+def report(name, dt, every=10, u_alert=2000.0):
+    """Per snapshot (every `every` minutes, and every one once max |u| > u_alert): max |u|, |v| and the
+    pressure of max |u|; T range in the top 3 levels and overall; surface T range; max |tdt_rad| and
+    its pressure; mean OLR. Reads <GFDL_DATA>/<debug exp>/run0001/atmos_debug.nc with xarray
+    (part of Isca's environment; netCDF4 not needed)."""
+    import xarray as xr
     path = os.path.join(os.environ['GFDL_DATA'], debug_name(name, dt), 'run0001', 'atmos_debug.nc')
     if not os.path.exists(path):
         sys.exit(f'{path} not found (run --debug first; a crashed run may leave it in the run dir)')
-    d = netCDF4.Dataset(path)
-    p = np.asarray(d['pfull'][:]) if 'pfull' in d.variables else np.arange(d['temp'].shape[1])
-    t = np.asarray(d['time'][:])
-    print(f'{path}\n  pfull: {p[0]:.3g} .. {p[-1]:.3g} hPa ({p.size} levels)')
+    d = xr.open_dataset(path, decode_times=False)
+    p = d['pfull'].values if 'pfull' in d else np.arange(d['temp'].shape[1])
+    t = d['time'].values
+    print(f'{path}\n  pfull: {p[0]:.3g} .. {p[-1]:.3g} hPa ({p.size} levels), {t.size} snapshots')
     print(f"{'min':>5s} {'max|u|':>8s} {'p[hPa]':>8s} {'max|v|':>8s} {'T top3 min/max':>16s} "
           f"{'T min/max':>12s} {'Ts min/max':>12s} {'max|tdt_rad|':>13s} {'@p[hPa]':>8s} {'OLR mean':>10s}")
     for i in range(t.size):
-        u = np.abs(np.asarray(d['ucomp'][i])); v = np.abs(np.asarray(d['vcomp'][i]))
-        T = np.asarray(d['temp'][i]); Ts = np.asarray(d['t_surf'][i])
-        q = np.abs(np.asarray(d['tdt_rad'][i]))
+        u = np.abs(d['ucomp'][i].values)
+        umax = np.nanmax(u)
+        if not (i % every == every - 1 or i == 0 or i == t.size - 1 or umax > u_alert or not np.isfinite(umax)):
+            continue
+        v = np.abs(d['vcomp'][i].values)
+        T = d['temp'][i].values; Ts = d['t_surf'][i].values
+        q = np.abs(d['tdt_rad'][i].values)
         ku = np.unravel_index(np.nanargmax(u), u.shape)[0]
         kq = np.unravel_index(np.nanargmax(q), q.shape)[0]
-        print(f'{t[i]:5.0f} {np.nanmax(u):8.0f} {p[ku]:8.3g} {np.nanmax(v):8.0f} '
+        print(f'{t[i]:5.0f} {umax:8.0f} {p[ku]:8.3g} {np.nanmax(v):8.0f} '
               f'{np.nanmin(T[:3]):7.0f}/{np.nanmax(T[:3]):<7.0f} {np.nanmin(T):5.0f}/{np.nanmax(T):<5.0f} '
               f'{np.nanmin(Ts):5.0f}/{np.nanmax(Ts):<5.0f} {np.nanmax(q):11.3g}  {p[kq]:8.3g} '
-              f'{np.nanmean(np.asarray(d["olr"][i])):10.4g}')
+              f'{np.nanmean(d["olr"][i].values):10.4g}')
     d.close()
 
 
