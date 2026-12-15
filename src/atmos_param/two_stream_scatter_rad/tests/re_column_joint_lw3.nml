@@ -1,0 +1,12 @@
+! Joint 3-band LW fit, Isca L40 weighting, Ps = 1 and 10 bar, p > 50 Pa (Guillot_fits.ipynb): rms 24.1 K.
+! run_re_column_bands.sh (ARC, Dec 15 2026), L40, module vs AGNI: 10 bar 26 K (dda) / 28 K (toon89),
+! 1 bar 19 / 18 K; module vs exact RE 3-10 K. Previous 2-band fit (re_column_joint_pf.nml): 133 / 141 K.
+&re_column_nml
+ f_abs = 1.6287e6,
+ n_sw_bands = 4,
+ sw_band_frac  = 0.2332, 0.1785, 0.1801, 0.4082,
+ sw_abs_a_band = 9.3481e-07, 3.3197e-05, 5.5445e-04, 4.9107e-02,
+ n_lw_bands = 3,
+ lw_band_frac  = 0.0929, 0.1142, 0.7929,
+ lw_abs_a_band = 8.9523e-06, 4.3947e-04, 8.5512e-02,
+/

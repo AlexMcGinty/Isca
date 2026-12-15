@@ -1,0 +1,248 @@
+"""
+3D clear-sky test of the multi-band radiation in two_stream_scatter_rad (v1.13 SW bands,
+v1.14 multi-band LW) for the pure-H2O TOI-561b atmosphere: the first GCM run with band
+opacities fitted to AGNI (Guillot_fits.ipynb, numerical RE, Isca L40 weighting).
+
+Everything except the radiation opacities is H2O_scatter_3d.py's clear-sky setup (grid,
+dynamics, sponge, black surface, close-in tidally locked geometry, dt_atmos 5 s, 4000-min
+segments, NCORES) with the v1.7 solvers (adding SW / dda LW), so the grey reference is the
+h2o_1bar_AD / h2o_10bar_AD run of H2O_scatter_3d_solvers.py (same solvers, one grey band each).
+
+Runs (omega = 0, black surface, no clouds)
+  name             Ps      levels  radiation
+  h2o_1bar_MB      1 bar   40      adding / dda, 4 SW + 3 LW bands (BANDS['joint_lw3'])   main test
+  h2o_10bar_MB     10 bar  40      same bands (kappa is a gas property: same for both Ps)
+
+The band set (BANDS['joint_lw3'], = src/.../tests/re_column_joint_lw3.nml):
+  1D radiative equilibrium with the real module at L40 vs AGNI: 1 bar 19 K rms, 10 bar 26 K,
+  against ~340 / ~460 K for the single grey bands (run_re_column_bands.sh).
+
+What to look at (vs h2o_1bar_AD)
+  * stability over the first segments (thick band: tau_LW(ps) ~ 800 at 1 bar, ~8000 at 10 bar)
+  * energy closure: global-mean OLR = global-mean swdn_toa (no SW is reflected: omega = 0)
+  * substellar column vs the 1D RE profile (dynamics cools it); nightside / day-night contrast
+  * per-band diagnostics: olr_b<k>, swdn_sfc_b<k>, tdt_lw_b<k>, tdt_solar_b<k>
+  * cost: radiation ~ (n_sw + n_lw) / 2 = 3.5x the grey solvers per call; check with --timing
+
+Timestep (DT_ATMOS_MB = 2 s, not 5 s): the thick LW band (kappa 0.086 vs grey 1.2e-3) makes the
+top layers' radiative damping time -1/(d tdt_k / d T_k) 2.7 s at 1 bar and 4.1 s at 10 bar
+(0.1-1 hPa, on the 1D RE profile with this namelist), against 35-70 s for the grey h2o_*_AD runs.
+Isca applies the physics tendency explicitly over the leapfrog step 2 dt, which is unstable for
+dt > ~tau_rad. 2 s leaves some margin; with 5 s expect the top levels to blow up within a segment.
+Total cost vs the grey AD runs: ~3.5 x 2.5 ~ 9x.
+
+Code: the bands need the multiband_sw branch. CODE_DIR (default: $ISCA_MB_CODE, else $GFDL_BASE)
+is compiled into its own codebase folder (Isca names it after the source path), so pointing it at a
+separate checkout does not touch the executables of runs using $GFDL_BASE. The script stops if
+CODE_DIR has no multi-band radiation.
+
+Usage
+  export ISCA_MB_CODE=/network/group/aopp/planetary/RTP039_MCGINTY_LAVA/isca_swtest
+  python H2O_multiband_3d.py --dry-run               # preflight + namelist, no Isca
+  python H2O_multiband_3d.py --timing 30 h2o_1bar_MB # 30 model-min fresh run in <name>_timing
+  python H2O_multiband_3d.py                         # DEFAULT_RUNS, N_RUNS segments (resumes)
+  python H2O_multiband_3d.py h2o_1bar_MB h2o_10bar_MB --jobs 2
+Do not change or pull CODE_DIR while runs are going (each segment copies the executable).
+"""
+
+import copy
+import functools
+import multiprocessing as mp
+import os
+import sys
+import time
+
+import numpy as np
+
+import H2O_scatter_3d as R
+
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+N_RUNS = 15                       # segments of R.MINUTES_PER_RUN (4000 min) -> ~42 days; extend later
+DT_ATMOS_MB = 2                   # s; see 'Timestep' above (H2O_scatter_3d uses 5 s)
+CODE_DIR = os.environ.get('ISCA_MB_CODE') or os.environ.get('GFDL_BASE')
+
+# Band sets [kappa in m2/kg at the planet's g; shares sum to 1]
+BANDS = {
+    # Guillot_fits.ipynb, Dec 15 2026: AGNI no-scattering H2O, Ps = 1 + 10 bar joint, p > 50 Pa,
+    # scored on Isca L40 levels; SW groups < 0.55, 0.55-0.7, 0.7-0.9, 0.9-5 um (no-scattering
+    # 10 bar direct beam). Fit gravity 10.92 m/s2 (AGNI) vs GRAV 10.91: 0.1%, not rescaled.
+    'joint_lw3': dict(
+        sw_band_frac=[0.2332, 0.1785, 0.1801, 0.4082],
+        sw_abs_a_band=[9.3481e-07, 3.3197e-05, 5.5445e-04, 4.9107e-02],
+        lw_band_frac=[0.0929, 0.1142, 0.7929],
+        lw_abs_a_band=[8.9523e-06, 4.3947e-04, 8.5512e-02]),
+}
+
+# name: (Ps [bar], num_levels, band set)
+RUNS = {
+    'h2o_1bar_MB':  (1,  40, 'joint_lw3'),
+    'h2o_10bar_MB': (10, 40, 'joint_lw3'),
+}
+DEFAULT_RUNS = ['h2o_1bar_MB']
+REFERENCE = {'h2o_1bar_MB': 'h2o_1bar_AD', 'h2o_10bar_MB': 'h2o_10bar_AD'}   # grey, same solvers
+
+MAX_BANDS = 8                     # MAX_SW_BANDS / MAX_LW_BANDS in two_stream_scatter_rad.F90
+
+
+# ----------------------------------------------------------------------------
+def check_bands(key):
+    b = BANDS[key]
+    for kind in ('sw', 'lw'):
+        f, k = np.asarray(b[f'{kind}_band_frac'], float), np.asarray(b[f'{kind}_abs_a_band'], float)
+        if not (1 <= f.size <= MAX_BANDS and f.size == k.size):
+            sys.exit(f'{key}: {kind} bands: {f.size} shares, {k.size} kappas (1..{MAX_BANDS}, equal)')
+        if np.any(f < 0) or abs(f.sum() - 1) > 1e-6:
+            sys.exit(f'{key}: {kind}_band_frac must be >= 0 and sum to 1 (sum {f.sum():.8f})')
+        if np.any(k < 0):
+            sys.exit(f'{key}: {kind}_abs_a_band must be >= 0')
+    return b
+
+
+def check_code(code_dir):
+    """Stop early if the source has no multi-band radiation (wrong branch)."""
+    f90 = os.path.join(code_dir or '', 'src', 'atmos_param', 'two_stream_scatter_rad',
+                       'two_stream_scatter_rad.F90')
+    try:
+        src = open(f90).read()
+    except OSError:
+        sys.exit(f'CODE_DIR = {code_dir}: {f90} not found (set ISCA_MB_CODE)')
+    if 'n_lw_bands' not in src or 'n_sw_bands' not in src:
+        sys.exit(f'CODE_DIR = {code_dir} has no n_sw_bands / n_lw_bands: check out the multiband_sw '
+                 f'branch there (git -C {code_dir} branch --show-current)')
+
+
+def build(name):
+    """H2O_scatter_3d scatter namelist at this Ps / levels, adding / dda, plus the band set."""
+    ps_bar, nlev, key = RUNS[name]
+    b = check_bands(key)
+    kth, kv, _ = R.get_opacities()       # grey fallbacks only: every band overrides them
+    rad_mod, flag, rad = R.rad_namelist('scatter', ps_bar, kth, kv)
+    nml = {**R.base_namelist(ps_bar, nlev), **copy.deepcopy(rad)}
+    nml['idealized_moist_phys_nml'][flag] = True
+    nml['main_nml']['dt_atmos'] = DT_ATMOS_MB
+    sr = nml['two_stream_scatter_rad_nml']
+    sr['sw_solver'] = 'adding'
+    sr['lw_solver'] = 'dda'
+    sr['n_sw_bands'] = len(b['sw_band_frac'])
+    sr['sw_band_frac'] = list(b['sw_band_frac'])
+    sr['sw_abs_a_band'] = list(b['sw_abs_a_band'])
+    sr['n_lw_bands'] = len(b['lw_band_frac'])
+    sr['lw_band_frac'] = list(b['lw_band_frac'])
+    sr['lw_abs_a_band'] = list(b['lw_abs_a_band'])
+    return rad_mod, nml
+
+
+def make_diag(rad_mod, name):
+    diag = R.make_diag(rad_mod)
+    b = BANDS[RUNS[name][2]]
+    for k in range(1, len(b['sw_band_frac']) + 1):
+        for f in ('swdn_sfc_b', 'tdt_solar_b'):
+            diag.add_field(rad_mod, f'{f}{k}', time_avg=True)
+    for k in range(1, len(b['lw_band_frac']) + 1):
+        for f in ('olr_b', 'lwdn_sfc_b', 'tdt_lw_b'):
+            diag.add_field(rad_mod, f'{f}{k}', time_avg=True)
+    return diag
+
+
+def preflight(name):
+    ps_bar, nlev, key = RUNS[name]
+    b = check_bands(key)
+    ps = ps_bar * 1e5
+    db = np.diff(R.sigma_half(nlev, **R.GRID))
+    lines = [f'  {name:14s} {ps_bar:>3} bar L{nlev}  adding/dda  bands {key}  (grey reference: {REFERENCE[name]})']
+    for f, k in zip(b['sw_band_frac'], b['sw_abs_a_band']):
+        p1 = R.GRAV / k if k > 0 else np.inf          # 1/e depth of the direct beam at mu = 1
+        lines.append(f'      SW share {f:.4f}  kappa {k:.3e}  1/e at mu=1: '
+                     + (f'{p1/100:9.3g} hPa' if p1 < ps else f'below the surface (tau_sfc {k*ps/R.GRAV:.3g})'))
+    for f, k in zip(b['lw_band_frac'], b['lw_abs_a_band']):
+        lines.append(f'      LW share {f:.4f}  kappa {k:.3e}  tau(ps) = {k*ps/R.GRAV:8.3g}  '
+                     f'max layer tau = {k*ps*db.max()/R.GRAV:7.3g}')
+    return '\n'.join(lines)
+
+
+def exp_name(name):
+    return R.exp_name(name)
+
+
+# ----------------------------------------------------------------------------
+def run_one(name):
+    try:
+        from isca import Experiment, Namelist
+        rad_mod, nml = build(name)
+        exp = Experiment(exp_name(name), codebase=CB)
+        exp.clear_rundir()
+        exp.diag_table = make_diag(rad_mod, name)
+        exp.namelist = Namelist(nml)
+        exp.run(1, use_restart=True, num_cores=R.NCORES, overwrite_data=False)
+        for i in range(2, N_RUNS + 1):
+            exp.run(i, num_cores=R.NCORES, overwrite_data=False)
+        return f'{name} done'
+    except Exception as e:                      # noqa: BLE001
+        return f'{name} FAILED: {e}'
+
+
+def timing_one(name, minutes):
+    from isca import Experiment, Namelist
+    rad_mod, nml = build(name)
+    nml['main_nml']['minutes'] = minutes
+    exp = Experiment(exp_name(name) + '_timing', codebase=CB)
+    exp.clear_rundir()
+    exp.diag_table = make_diag(rad_mod, name)
+    exp.namelist = Namelist(nml)
+    t0 = time.time()
+    exp.run(1, use_restart=False, num_cores=R.NCORES, overwrite_data=True)
+    return f'{name}: {minutes} model min ({minutes*60//DT_ATMOS_MB} steps) in {time.time()-t0:.0f} s wall'
+
+
+CB = None
+
+if __name__ == '__main__':
+    args = [a for a in sys.argv[1:] if not a.startswith('-')]
+    dry = '--dry-run' in sys.argv
+    force = '--force' in sys.argv
+    jobs, tmin = 1, None
+    if '--timing' in sys.argv:
+        tmin = int(sys.argv[sys.argv.index('--timing') + 1])
+        args = [a for a in args if a != str(tmin)]
+    if '--jobs' in sys.argv:
+        jobs = int(sys.argv[sys.argv.index('--jobs') + 1])
+        args = [a for a in args if a != str(jobs)]
+    names = args or DEFAULT_RUNS
+    for n in names:
+        if n not in RUNS:
+            sys.exit(f'unknown run {n}; choose from {list(RUNS)}')
+    assert (R.MINUTES_PER_RUN * 60) % DT_ATMOS_MB == 0
+
+    print(f'code: {CODE_DIR}')
+    print(f'{N_RUNS} segments x {R.MINUTES_PER_RUN} min = {N_RUNS*R.MINUTES_PER_RUN/1440:.0f} days, '
+          f'dt = {DT_ATMOS_MB} s, {R.NCORES} cores per run')
+    print('preflight:')
+    for n in names:
+        print(preflight(n))
+
+    if dry:
+        for n in names:
+            _, nml = build(n)
+            print(f'\n[{n}] two_stream_scatter_rad_nml:')
+            for k, v in nml['two_stream_scatter_rad_nml'].items():
+                print(f'    {k:30s} {v}')
+        sys.exit(0)
+
+    check_code(CODE_DIR)
+    from isca import GreyCodeBase
+    import H2O_scatter_3d_solvers as S          # compile lock shared with the other 3D scripts
+    CB = GreyCodeBase.from_directory(CODE_DIR)
+    S.compile_locked(CB, force)
+    work = run_one if tmin is None else functools.partial(timing_one, minutes=tmin)
+    if jobs > 1:
+        with mp.Pool(jobs) as pool:
+            for out in pool.imap_unordered(work, names):
+                print(out, flush=True)
+    else:
+        for n in names:
+            out = work(n)
+            print(out, flush=True)
+            if 'FAILED' in out and len(names) == 1:
+                sys.exit(1)
