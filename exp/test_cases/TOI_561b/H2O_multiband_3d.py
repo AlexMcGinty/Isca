@@ -94,15 +94,52 @@ BANDS = {
         lw_abs_a_band=[8.9523e-06, 4.3947e-04, 8.5512e-02]),
 }
 
+# v1.15 calibrated LW (AGNI_picket_calibration.ipynb): T-dependent Planck shares from a table
+# (lw_beta_file) and kappa_b(p) = kappa_b (p/p_ref)**alpha_b. kappa, alpha and p_ref are read from the
+# table header written by the notebook ('... | kappa [m2/kg] k1 .. kn | alpha a1 .. an P_REF p Pa').
+# Copy the table from atmlxint2 into the code tree: $CODE_DIR/input/lw_beta/<file>.
+CAL_TABLES = {
+    'cal_nb4_alpha': 'lw_beta_T_cal_nb4_alpha.txt',          # Dec 16: 4 bins, alpha, grey runs at weight 0.3
+}
+for _key, _f in CAL_TABLES.items():
+    BANDS[_key] = dict(sw_band_frac=BANDS['joint_lw3']['sw_band_frac'],
+                       sw_abs_a_band=BANDS['joint_lw3']['sw_abs_a_band'],
+                       lw_beta_table=_f)          # LW filled in from the table header by check_bands
+
+
+def read_cal_table(fname):
+    """kappa, alpha, p_ref and the number of bins from a calibration table header."""
+    path = os.path.join(CODE_DIR or '', 'input', 'lw_beta', fname)
+    try:
+        head = open(path).readline()
+    except OSError:
+        sys.exit(f'{path} not found: copy it from atmlxint2 (data/picket_cal/) into $CODE_DIR/input/lw_beta/')
+    parts = [x.strip() for x in head.lstrip('#').split('|')]
+    nb = len(parts[0].split()) - 1
+    kap = [float(v) for v in parts[1].split()[2:]]          # 'kappa [m2/kg] k1 .. kn'
+    alpha, p_ref = [0.0] * nb, 1.0e4
+    if len(parts) > 2 and parts[2].startswith('alpha'):
+        w = parts[2].split()
+        alpha = [float(v) for v in w[1:1 + nb]]
+        p_ref = float(w[w.index('P_REF') + 1])
+    if len(kap) != nb or len(alpha) != nb:
+        sys.exit(f'{path}: header has {nb} bins but {len(kap)} kappas / {len(alpha)} alphas')
+    return dict(lw_beta_file=path, lw_abs_a_band=kap, lw_alpha_band=alpha, lw_p_ref=p_ref,
+                lw_band_frac=[1.0 / nb] * nb)                 # unused by the module with lw_beta_file
+
+
 # name: (Ps [bar], num_levels, band set; None = grey control, one band each)
 RUNS = {
     'h2o_1bar_MB':     (1,  40, 'joint_lw3'),
+    'h2o_1bar_MBcal':  (1,  40, 'cal_nb4_alpha'),
+    'h2o_10bar_MBcal': (10, 40, 'cal_nb4_alpha'),
     'h2o_10bar_MB':    (10, 40, 'joint_lw3'),
     'h2o_1bar_AD_sp':  (1,  40, None),
     'h2o_10bar_AD_sp': (10, 40, None),
 }
 DEFAULT_RUNS = ['h2o_1bar_MB']
 REFERENCE = {'h2o_1bar_MB': 'h2o_1bar_AD_sp', 'h2o_10bar_MB': 'h2o_10bar_AD_sp',   # grey, same everything
+             'h2o_1bar_MBcal': 'h2o_1bar_MB', 'h2o_10bar_MBcal': 'h2o_10bar_MB',   # old fixed-share bands
              'h2o_1bar_AD_sp': 'h2o_1bar_AD', 'h2o_10bar_AD_sp': 'h2o_10bar_AD'}    # same, weak sponge
 
 MAX_BANDS = 8                     # MAX_SW_BANDS / MAX_LW_BANDS in two_stream_scatter_rad.F90
@@ -111,6 +148,8 @@ MAX_BANDS = 8                     # MAX_SW_BANDS / MAX_LW_BANDS in two_stream_sc
 # ----------------------------------------------------------------------------
 def check_bands(key):
     b = BANDS[key]
+    if 'lw_beta_table' in b and 'lw_beta_file' not in b:
+        b.update(read_cal_table(b['lw_beta_table']))
     for kind in ('sw', 'lw'):
         f, k = np.asarray(b[f'{kind}_band_frac'], float), np.asarray(b[f'{kind}_abs_a_band'], float)
         if not (1 <= f.size <= MAX_BANDS and f.size == k.size):
@@ -130,6 +169,8 @@ def check_code(code_dir):
         src = open(f90).read()
     except OSError:
         sys.exit(f'CODE_DIR = {code_dir}: {f90} not found (set ISCA_MB_CODE)')
+    if any(BANDS[RUNS[r][2]].get('lw_beta_table') for r in RUNS if RUNS[r][2]) and 'lw_beta_file' not in src:
+        print(f'note: CODE_DIR = {code_dir} has no lw_beta_file (v1.15): the *_MBcal runs need it')
     if 'n_lw_bands' not in src or 'n_sw_bands' not in src:
         sys.exit(f'CODE_DIR = {code_dir} has no n_sw_bands / n_lw_bands: check out the multiband_sw '
                  f'branch there (git -C {code_dir} branch --show-current)')
@@ -156,6 +197,10 @@ def build(name):
     sr['n_lw_bands'] = len(b['lw_band_frac'])
     sr['lw_band_frac'] = list(b['lw_band_frac'])
     sr['lw_abs_a_band'] = list(b['lw_abs_a_band'])
+    if 'lw_beta_file' in b:               # v1.15 calibrated picket fence
+        sr['lw_beta_file'] = b['lw_beta_file']
+        sr['lw_alpha_band'] = list(b['lw_alpha_band'])
+        sr['lw_p_ref'] = b['lw_p_ref']
     return rad_mod, nml
 
 
@@ -187,6 +232,14 @@ def preflight(name):
         p1 = R.GRAV / k if k > 0 else np.inf          # 1/e depth of the direct beam at mu = 1
         lines.append(f'      SW share {f:.4f}  kappa {k:.3e}  1/e at mu=1: '
                      + (f'{p1/100:9.3g} hPa' if p1 < ps else f'below the surface (tau_sfc {k*ps/R.GRAV:.3g})'))
+    if 'lw_beta_file' in b:
+        pr = b['lw_p_ref']; sig = R.sigma_half(nlev, **R.GRID); ph = sig * ps
+        lines.append(f'      LW: shares beta(T) from {b["lw_beta_file"]}, p_ref {pr:g} Pa')
+        for k, a in zip(b['lw_abs_a_band'], b['lw_alpha_band']):
+            tau = k * pr / (R.GRAV * (1 + a)) * (ph / pr) ** (1 + a)            # tau from the top
+            lines.append(f'      LW kappa(p_ref) {k:.3e}  alpha {a:.3f}  tau(ps) = {tau[-1]:8.3g}  '
+                         f'max layer tau = {np.diff(tau).max():7.3g}  top-layer tau = {tau[1]:.3g}')
+        return '\n'.join(lines)
     for f, k in zip(b['lw_band_frac'], b['lw_abs_a_band']):
         lines.append(f'      LW share {f:.4f}  kappa {k:.3e}  tau(ps) = {k*ps/R.GRAV:8.3g}  '
                      f'max layer tau = {k*ps*db.max()/R.GRAV:7.3g}')

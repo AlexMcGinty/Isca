@@ -192,6 +192,15 @@
 !!    optics (cld_*_lw_band, or optics-table rows lw1..lw8). Fluxes  !!
 !!    are summed. Diagnostics olr_b<k>, lwdn_sfc_b<k>, tdt_lw_b<k>.  !!
 !!    n_lw_bands = 1 (default) runs the v1.13 code.                  !!
+!!  - v1.15: calibrated picket fence (n_lw_bands > 1). lw_beta_file: !!
+!!    table "T beta_1 ... beta_n" (n = n_lw_bands, T ascending, '#'  !!
+!!    comments); band b emits beta_b(T) pi B(T), beta linear in T    !!
+!!    between rows, clamped at the ends, rows renormalised to sum 1, !!
+!!    so sum_b beta_b(T) = 1 at every T. Replaces lw_band_frac.      !!
+!!    lw_alpha_band(b) >= 0: gas absorption of band b is             !!
+!!    lw_abs_a_band(b) (p/lw_p_ref)**alpha, integrated exactly over  !!
+!!    each layer. Empty lw_beta_file and alpha = 0 (defaults) run    !!
+!!    the v1.14 code. Calibration: AGNI_picket_calibration.ipynb.    !!
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 module two_stream_scatter_rad_mod
@@ -374,6 +383,14 @@ logical :: tab_lw_found(MAX_LW_BANDS) = .false.
 real    :: tab_Q_lw(MAX_LW_BANDS), tab_ssa_lw(MAX_LW_BANDS), tab_g_lw(MAX_LW_BANDS), tab_lam_lw(MAX_LW_BANDS)
 integer :: id_olr_b(MAX_LW_BANDS) = 0, id_lwdn_sfc_b(MAX_LW_BANDS) = 0, id_tdt_lw_b(MAX_LW_BANDS) = 0
 
+! v1.15: temperature-dependent Planck shares (lw_beta_file) and pressure-dependent band opacity
+! kappa_b(p) = lw_abs_a_band(b) (p/lw_p_ref)**lw_alpha_band(b). See the header.
+character(len=256) :: lw_beta_file = ''
+real    :: lw_alpha_band(MAX_LW_BANDS) = 0.0
+real    :: lw_p_ref = 1.0e4
+integer :: n_beta = 0
+real, allocatable :: beta_T(:), beta_tab(:,:)    ! (n_beta), (n_beta, n_lw_bands)
+
 ! ---------------------------------------------------------------------------------
 ! v1.8: condensate cloud scheme, ported from two_stream_gray_rad (same names and
 ! defaults; default condensation curve = MgSiO3, Roman & Rauscher 2019)
@@ -501,7 +518,8 @@ namelist/two_stream_scatter_rad_nml/ solar_constant, del_sol, del_sw, &
            test_cld_tau_sw_band, test_cld_ssa_sw_band, test_cld_g_sw_band, &
            cld_Q_sw_band, cld_ssa_sw_band, cld_g_sw_band, &
            n_lw_bands, lw_band_frac, lw_abs_a_band, lw_sca_a_band, &
-           test_cld_tau_lw_band, test_cld_ssa_lw_band, cld_Q_lw_band, cld_ssa_lw_band, cld_g_lw_band
+           test_cld_tau_lw_band, test_cld_ssa_lw_band, cld_Q_lw_band, cld_ssa_lw_band, cld_g_lw_band, &
+           lw_beta_file, lw_alpha_band, lw_p_ref
 
 
 !==================================================================================
@@ -1001,6 +1019,10 @@ real, dimension(size(q,1),size(q,2),size(q,3))   :: tau_sw_b             ! v1.13
 real, dimension(size(q,1),size(q,2),size(q,3)+1) :: bdir, bdn, bup       ! v1.13: band fluxes
 real, dimension(size(q,1),size(q,2),size(q,3))   :: tdt_b                ! v1.13: band heating
 real, dimension(size(q,3))   :: b_top_col, b_bot_col         ! v1.7 LW: B = sigma T^4/pi at layer top and bottom
+real, dimension(size(q,1),size(q,2),size(q,3)) :: afac      ! v1.15: layer-mean (p/lw_p_ref)**alpha
+real :: a1                                                    ! v1.15: 1 + alpha
+logical :: use_beta                                           ! v1.15: Planck shares from lw_beta_file
+real :: bsurf                                                 ! v1.15: band surface source (pi B_s share / pi)
 
 ! close-in insolation
 real :: ci_lat_f, ci_lat_d
@@ -1369,9 +1391,19 @@ if (n_lw_bands > 1) then
 ! once per band, fluxes summed into lw_up and lw_down.
 pi_B_surf = stefan * t_surf * t_surf * t_surf * t_surf
 pi_B = stefan * t * t * t * t
+use_beta = len_trim(lw_beta_file) > 0
 do b = 1, n_lw_bands
   lw_scatter_coeff = blw_sca_a(b) + lw_sca_b * q
-  lw_abs_coeff     = blw_abs_a(b) + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
+  if (lw_alpha_band(b) /= 0.0) then
+    ! v1.15: kappa(p) = lw_abs_a_band (p/p_ref)**alpha; afac = layer mean of (p/p_ref)**alpha, so the
+    ! layer optical depth is the exact integral of kappa(p) dp/g (p_half(:,:,1) = 0 is fine: alpha >= 0)
+    a1 = 1.0 + lw_alpha_band(b)
+    afac = lw_p_ref / a1 * ((p_half(:,:,2:n+1)/lw_p_ref)**a1 - (p_half(:,:,1:n)/lw_p_ref)**a1) &
+           / (p_half(:,:,2:n+1) - p_half(:,:,1:n))
+    lw_abs_coeff   = blw_abs_a(b) * afac + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
+  else
+    lw_abs_coeff   = blw_abs_a(b) + lw_abs_b * q + lw_abs_c * log(carbon_conc / 360.)
+  endif
   gsca = g_asym * lw_scatter_coeff
   if (do_test_cloud) call add_test_cloud(p_half, blw_test_tau(b), blw_test_ssa(b), lw_abs_coeff, lw_scatter_coeff)
   if (do_test_cloud) call add_test_cloud_g(p_half, blw_test_tau(b), blw_test_ssa(b), g_asym, gsca)
@@ -1386,13 +1418,20 @@ do b = 1, n_lw_bands
   do i = 1, (ie-is+1)
     do j = 1, (je-js+1)
       call layer_g(gsca(i,j,:), lw_scatter_coeff(i,j,:), g_col)
-      call layer_source(n, lw_band_frac(b)*pi_B(i,j,:)/pi, b_top_col, b_bot_col)
+      if (use_beta) then
+        ! v1.15: each layer emits beta_b(T_k) pi B(T_k); the surface beta_b(T_s) pi B(T_s)
+        call layer_source(n, lw_beta(t(i,j,:), b)*pi_B(i,j,:)/pi, b_top_col, b_bot_col)
+        bsurf = lw_beta(t_surf(i,j), b)*pi_B_surf(i,j)/pi
+      else
+        call layer_source(n, lw_band_frac(b)*pi_B(i,j,:)/pi, b_top_col, b_bot_col)
+        bsurf = lw_band_frac(b)*pi_B_surf(i,j)/pi
+      endif
       if (lw_solver_flag == SOLVER_TOON89) then
         call lw_toon89_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
-                           lw_band_frac(b)*pi_B_surf(i,j)/pi, bup(i,j,:), bdn(i,j,:))
+                           bsurf, bup(i,j,:), bdn(i,j,:))
       else
         call lw_dda_col(n, -lw_del_tau(i,j,:), lw_ss_albedo(i,j,:), g_col, b_top_col, b_bot_col, &
-                        lw_band_frac(b)*pi_B_surf(i,j)/pi, bup(i,j,:), bdn(i,j,:))
+                        bsurf, bup(i,j,:), bdn(i,j,:))
       endif
     enddo
   enddo
@@ -1630,6 +1669,8 @@ subroutine two_stream_scatter_rad_end
   deallocate (lw_up            )
   deallocate (lw_down          )
   deallocate (lw_flux          )
+  if (allocated(beta_T))   deallocate (beta_T)      ! v1.15
+  if (allocated(beta_tab)) deallocate (beta_tab)
   deallocate (sw_up            )
   deallocate (sw_down          )
   deallocate (sw_down_direct   )
@@ -2539,10 +2580,20 @@ endif
 if (n_lw_bands > 1) then
   if (lw_solver_flag == SOLVER_CENTRED) call error_mesg('two_stream_scatter_rad', &
       'n_lw_bands > 1 needs lw_solver = "dda" or "toon89".', FATAL)
-  if (any(lw_band_frac(1:n_lw_bands) < 0.0)) call error_mesg('two_stream_scatter_rad', &
-      'n_lw_bands > 1: set lw_band_frac (>= 0) for every band.', FATAL)
-  if (abs(sum(lw_band_frac(1:n_lw_bands)) - 1.0) > 1.0e-6) call error_mesg('two_stream_scatter_rad', &
-      'lw_band_frac(1:n_lw_bands) must sum to 1.', FATAL)
+  if (len_trim(lw_beta_file) > 0) then
+    call read_lw_beta_table()          ! v1.15: replaces lw_band_frac
+  else
+    if (any(lw_band_frac(1:n_lw_bands) < 0.0)) call error_mesg('two_stream_scatter_rad', &
+        'n_lw_bands > 1: set lw_band_frac (>= 0) for every band.', FATAL)
+    if (abs(sum(lw_band_frac(1:n_lw_bands)) - 1.0) > 1.0e-6) call error_mesg('two_stream_scatter_rad', &
+        'lw_band_frac(1:n_lw_bands) must sum to 1.', FATAL)
+  endif
+  if (any(lw_alpha_band(1:n_lw_bands) < 0.0)) call error_mesg('two_stream_scatter_rad', &
+      'lw_alpha_band must be >= 0.', FATAL)
+  if (lw_p_ref <= 0.0) call error_mesg('two_stream_scatter_rad', 'lw_p_ref must be > 0.', FATAL)
+else
+  if (len_trim(lw_beta_file) > 0) call error_mesg('two_stream_scatter_rad', &
+      'lw_beta_file needs n_lw_bands > 1.', FATAL)
 endif
 do k = 1, n_lw_bands
   blw_abs_a(k) = lw_abs_a;         if (lw_abs_a_band(k) >= 0.0)        blw_abs_a(k) = lw_abs_a_band(k)
@@ -2569,6 +2620,9 @@ if (n_lw_bands > 1 .and. mpp_pe() == 0) then
     write(*,'(a,i5,f12.4,2es12.4,3f10.5)') ' two_stream_scatter_rad: ', k, lw_band_frac(k), blw_abs_a(k), &
          blw_sca_a(k), blw_cld_Q(k), blw_cld_ssa(k), blw_cld_g(k)
   enddo
+  if (any(lw_alpha_band(1:n_lw_bands) /= 0.0)) write(*,'(a,8f8.4)') &
+       ' two_stream_scatter_rad:   lw_alpha_band (kappa = lw_abs_a_band (p/lw_p_ref)**alpha):', lw_alpha_band(1:n_lw_bands)
+  if (any(lw_alpha_band(1:n_lw_bands) /= 0.0)) write(*,'(a,es12.4,a)') ' two_stream_scatter_rad:   lw_p_ref =', lw_p_ref, ' Pa'
 endif
 end subroutine setup_lw_bands
 
@@ -2594,6 +2648,101 @@ end subroutine register_lw_band_diags
 ! ==================================================================================
 ! v1.12: condensate species from a table
 ! ==================================================================================
+subroutine read_lw_beta_table()
+! v1.15: reads lw_beta_file, rows "T beta_1 ... beta_n" with n = n_lw_bands exactly, T strictly
+! increasing, beta >= 0. Blank lines and text after '#' are skipped. Rows are renormalised to sum to 1
+! (FATAL if a row sum is off by more than 1e-3), so linear interpolation keeps sum_b beta_b(T) = 1.
+! Every PE reads the file (it is small).
+integer, parameter :: MAXROWS = 20000
+character(len=1024) :: line
+character(len=512)  :: msg
+real, allocatable :: tt(:), bb(:,:)
+real :: v(MAX_LW_BANDS + 1), s
+integer :: u, io, io2, nline, m, i, b_
+
+if (allocated(beta_T)) deallocate(beta_T)
+if (allocated(beta_tab)) deallocate(beta_tab)
+allocate(tt(MAXROWS), bb(MAXROWS, n_lw_bands))
+m = 0; nline = 0
+open(newunit=u, file=trim(lw_beta_file), status='old', action='read', iostat=io)
+if (io /= 0) call error_mesg('two_stream_scatter_rad', 'cannot open lw_beta_file "'//trim(lw_beta_file)//'"', FATAL)
+do
+  read(u, '(a)', iostat=io) line
+  if (io /= 0) exit
+  nline = nline + 1
+  i = index(line, '#')
+  if (i > 0) line(i:) = ' '
+  if (len_trim(line) == 0) cycle
+  read(line, *, iostat=io) v(1:n_lw_bands+1)
+  read(line, *, iostat=io2) v(1:n_lw_bands+2)       ! one value too many must fail
+  if (io /= 0 .or. (io2 == 0 .and. n_lw_bands < MAX_LW_BANDS)) then
+    write(msg, '(a,i0,a,i0,a)') 'lw_beta_file "'//trim(lw_beta_file)//'", line ', nline, &
+         ': expected T and ', n_lw_bands, ' Planck shares (n_lw_bands)'
+    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+  endif
+  m = m + 1
+  if (m > MAXROWS) call error_mesg('two_stream_scatter_rad', 'lw_beta_file: too many rows', FATAL)
+  tt(m) = v(1); bb(m,:) = v(2:n_lw_bands+1)
+enddo
+close(u)
+
+if (m < 2) call error_mesg('two_stream_scatter_rad', 'lw_beta_file: needs at least 2 rows', FATAL)
+if (any(tt(2:m) <= tt(1:m-1))) call error_mesg('two_stream_scatter_rad', &
+    'lw_beta_file: T must increase strictly from row to row', FATAL)
+if (any(bb(1:m,:) < 0.0)) call error_mesg('two_stream_scatter_rad', 'lw_beta_file: Planck shares must be >= 0', FATAL)
+do i = 1, m
+  s = sum(bb(i,:))
+  if (abs(s - 1.0) > 1.0e-3) then
+    write(msg, '(a,f10.2,a,f10.6)') 'lw_beta_file: shares at T =', tt(i), ' K sum to', s
+    call error_mesg('two_stream_scatter_rad', trim(msg), FATAL)
+  endif
+  if (abs(s - 1.0) > 1.0e-12) bb(i,:) = bb(i,:) / s
+enddo
+n_beta = m
+allocate(beta_T(m), beta_tab(m, n_lw_bands))
+beta_T = tt(1:m); beta_tab = bb(1:m,:)
+deallocate(tt, bb)
+if (mpp_pe() == 0) then
+  write(*,'(a,i0,a,f8.1,a,f8.1,a)') ' two_stream_scatter_rad: Planck shares beta_b(T) from '//trim(lw_beta_file)// &
+       ' (', m, ' rows, ', beta_T(1), '-', beta_T(m), ' K; lw_band_frac ignored)'
+  do i = 1, 4
+    s = 1000.0 * i
+    write(*,'(a,f7.0,a,8f8.4)') ' two_stream_scatter_rad:   beta(', s, ' K) =', &
+         (lw_beta(s, b_), b_ = 1, n_lw_bands)
+  enddo
+endif
+end subroutine read_lw_beta_table
+
+! ==================================================================================
+
+elemental real function lw_beta(tv, b)
+! v1.15: Planck share of LW band b at temperature tv from the lw_beta_file table:
+! linear in T between rows, clamped outside the table range.
+real, intent(in)    :: tv
+integer, intent(in) :: b
+integer :: lo, hi, mid
+real :: w
+if (tv <= beta_T(1)) then
+  lw_beta = beta_tab(1, b); return
+endif
+if (tv >= beta_T(n_beta)) then
+  lw_beta = beta_tab(n_beta, b); return
+endif
+lo = 1; hi = n_beta
+do while (hi - lo > 1)
+  mid = (lo + hi) / 2
+  if (beta_T(mid) <= tv) then
+    lo = mid
+  else
+    hi = mid
+  endif
+enddo
+w = (tv - beta_T(lo)) / (beta_T(hi) - beta_T(lo))
+lw_beta = beta_tab(lo, b) + w * (beta_tab(hi, b) - beta_tab(lo, b))
+end function lw_beta
+
+! ==================================================================================
+
 subroutine read_cld_species_table()
 ! Sets cld_A, cld_B, cld_p_coeff, cld_mh_coeff, cld_rho_part and cld_mu_gas from the row of
 ! cld_species_file whose first column is cld_species (case-insensitive). Row format:
